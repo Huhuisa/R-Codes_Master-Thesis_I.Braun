@@ -1,0 +1,995 @@
+---
+title: "Radiale Wachstumskurven je Standort"
+subtitle: "Ringbreite über Kambialalter, farblich nach Pith-Status (getroffen / geschätzt / keine Info)"
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+# Ziel
+
+Dieses Dokument erstellt forstwissenschaftliche Radial-Wachstumskurven: **Ringbreite (mm/Jahr) über dem Kambialalter** (Jahre seit dem Mark, Mark = Alter 0). Für jeden Standort mit finaler Masterchronologie entsteht eine **eigene Abbildung** mit einer Kurve je Baum.
+
+**Datenbasis:** Rohe, nicht detrendete Ringbreiten (`results[[site]]$rwl`) aus der Hauptpipeline, beschränkt auf Bäume, die Teil der finalen, gewählten Masterchronologie sind (`results[[site]]$final$series`).
+
+**Speicherorte:** Alle Abbildungen (je Standort mehrere Serien: rohe Kurven, geglättete Einzelbaumkurven, kumulativer Durchmesser, Stichprobengröße, Einteilung in Drittel) werden als PNG (300 dpi) und PDF in `D:/Thesis Results structured/Abbildungen` gespeichert, die Tabellen als CSV in `D:/Thesis Results structured/Tabellen`. Alle Beschriftungen darin sind auf Englisch. Für die Einbettung in die PDF werden die Bilder zusätzlich in Unterordnern neben dieser `.qmd`-Datei abgelegt.
+
+# Pith-Kategorisierung
+
+Es werden drei Kategorien pro Baum unterschieden. Die Kategorisierung orientiert sich an dem `YearsToPith`-Eintrag in der `.pos`-Datei:
+
+1.  **Kern direkt getroffen** (in den Abbildungen: „Pith reached“): Der `DistanceToPith`-Tag ist vorhanden, aber `YearsToPith = 0` (Der Bohrkern traf das Mark, weshalb keine Schätzung nötig war)
+2.  **Pith-Schätzung vorhanden** (in den Abbildungen: „Pith estimated“): Der `DistanceToPith`-Tag ist vorhanden und `YearsToPith ≠ 0` (Das Mark wurde nicht erreicht, weshalb der Abstand/ die Jahre bis zum Mark manuell mit CooRecorder geschätzt wurden).
+3.  **Keine Pith-Information** (in den Abbildungen: „No pith information“): Der `DistanceToPith`-Tag fehlt in der Datei komplett. (Mark wurde weder getroffen noch eine Schätzung vorgenommen, Diese Kategorie dient als zusätzliche Kontrolle.)
+
+Ein komplett fehlendes Tag und ein vorhandenes Tag mit dem Wert 0 ergeben beim einfachen Auslesen beide den Wert 0, müssen aber unterschiedlich behandelt werden. Die Extraktionsfunktion (`extract_pith_info()`) gibt deshalb zusätzlich zurück, ob das Tag vorhanden ist.
+
+# Reichweite der Pith-Schätzungen
+
+Pith-Schätzungen werden in `read_pos()` an das innerste Ende der Ringserie angehängt und betreffen daher nur den Anfang der Kurve (niedriges Kambialalter). Die Kurve bei höherem Kambialalter beruht ausschließlich auf Messungen. Die Zahl der Bäume je Kambialalter wird im Abschnitt zur Stichprobengröße dargestellt; ein Wiederanstieg am Kurvenende wird im letzten Kapitel quantifiziert.
+
+# Pakete laden
+
+```{r}
+#| label: pakete
+library(stringr)
+library(ggplot2)
+```
+
+# Ausgabeordner
+
+```{r}
+#| label: ausgabeordner
+
+# Output folders for the final figures and tables, plus a helper that
+# saves a ggplot as PNG (300 dpi) and PDF. File names start with "growth_".
+
+fig_dir <- "D:/Thesis Results structured/Abbildungen"
+tab_dir <- "D:/Thesis Results structured/Tabellen"
+for (d in c(fig_dir, tab_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+
+save_ggplot_final <- function(p, name, width, height, dpi = 300) {
+  ggsave(file.path(fig_dir, paste0(name, ".png")), plot = p,
+         width = width, height = height, units = "in", dpi = dpi)
+  ggsave(file.path(fig_dir, paste0(name, ".pdf")), plot = p,
+         width = width, height = height, units = "in")
+  invisible(NULL)
+}
+
+# Formats numeric columns of a data frame for CSV export (used before
+# write.csv, so the CSV files can be read into LaTeX without further
+# formatting): columns containing non-integer values get exactly two
+# decimals (e.g. "1.00", "-0.40"); integer-valued columns stay unchanged.
+round_numeric <- function(df, digits = 2) {
+  for (nm in names(df)) {
+    x <- df[[nm]]
+    if (is.numeric(x) && any(x != round(x), na.rm = TRUE)) {
+      df[[nm]] <- ifelse(is.na(x), NA_character_, sprintf(paste0("%.", digits, "f"), x))
+    }
+  }
+  df
+}
+```
+
+# Ergebnisse laden
+
+```{r}
+#| label: ergebnisse-laden
+results_rds_path <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/results_masterchronologien.rds"
+
+if (!file.exists(results_rds_path)) {
+  stop("Could not find results_masterchronologien.rds at:\n  ", results_rds_path)
+}
+
+results <- readRDS(results_rds_path)
+
+site_configs <- lapply(results, function(r) r$config)
+names(site_configs) <- names(results)
+
+load("D:/Thesis Results structured/statistische Verfahren/standort_setup.RData")
+
+required_funs <- c("filter_valid_pos_files", "rename_core", "has_year",
+                    "species_codes", "target_species", "extract_species",
+                    "filter_target_species")
+missing_funs <- setdiff(required_funs, ls())
+if (length(missing_funs) > 0) {
+  stop("The following objects are missing after loading standort_setup.RData: ",
+       paste(missing_funs, collapse = ", "))
+}
+```
+
+# Pith-Status pro Baum ermitteln
+
+```{r}
+#| label: funktion-extract-pith-info
+# Robust extraction of DistanceToPith/YearsToPith. Returns, in addition
+# to the two numeric values, whether the DistanceToPith tag was present
+# in the file at all (tag_present) - this is needed to distinguish "tag
+# missing entirely" from "tag present with value 0" (pith physically
+# reached), since both would otherwise read as the numeric value 0.
+extract_pith_info <- function(lines) {
+  hit <- grep("DistanceToPith", lines, value = TRUE)
+  tag_present <- length(hit) > 0
+
+  get_value <- function(tag) {
+    if (!tag_present) return(0)
+    parts <- unlist(strsplit(hit, split = "="))
+    parts <- unlist(strsplit(parts, split = ";"))
+    idx <- grep(tag, parts)
+    if (length(idx) == 0 || (idx[1] + 1) > length(parts)) return(0)
+    val <- suppressWarnings(as.numeric(gsub(",", ".", parts[idx[1] + 1])))
+    if (length(val) == 0 || is.na(val)) return(0)
+    val
+  }
+
+  list(
+    tag_present  = tag_present,
+    distancepith = get_value("DistanceToPith"),
+    numyearspith = get_value("YearsToPith")
+  )
+}
+```
+
+```{r}
+#| label: funktion-pith-kategorie
+# Classifies each sample into one of three categories, based on
+# YearsToPith: tag missing -> no information at all; tag present with
+# YearsToPith == 0 -> pith physically reached (no estimation needed);
+# tag present with YearsToPith != 0 -> pith estimated.
+get_pith_category <- function(config, target = target_species) {
+  all_files <- list.files(config$path, recursive = TRUE, pattern = "\\.pos$", full.names = TRUE)
+  valid_files <- filter_valid_pos_files(all_files)
+  valid_files <- filter_target_species(valid_files, target)
+  if (length(valid_files) == 0) return(NULL)
+
+  category <- vapply(valid_files, function(f) {
+    lines <- readLines(f, warn = FALSE)
+    info <- extract_pith_info(lines)
+
+    if (!info$tag_present)          "No pith information"
+    else if (info$numyearspith == 0) "Pith reached"
+    else                              "Pith estimated"
+  }, character(1))
+
+  data.frame(
+    Sample        = rename_core(valid_files),
+    Pith_category = unname(category),
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+# Wachstumsdaten aufbereiten
+
+```{r}
+#| label: funktion-growth-curve-data
+# Raw ring width (mm) vs. cambial age (innermost available year = age 0)
+# for every tree in the site's final masterchronology.
+build_growth_curve_data <- function(site_result, site) {
+  if (is.null(site_result$final)) return(NULL)
+
+  selected_trees <- colnames(site_result$final$series)
+  rwl <- site_result$rwl[, selected_trees, drop = FALSE]
+  years <- as.numeric(rownames(rwl))
+
+  do.call(rbind, lapply(selected_trees, function(tree) {
+    widths <- rwl[[tree]]
+    valid  <- which(!is.na(widths))
+    if (length(valid) == 0) return(NULL)
+    first_year <- years[min(valid)]
+    data.frame(
+      Site = site, Sample = tree,
+      Age = years[valid] - first_year,
+      Width_mm = widths[valid],
+      stringsAsFactors = FALSE
+    )
+  }))
+}
+```
+
+```{r}
+#| label: wachstumsdaten-zusammenfuehren
+growth_data <- do.call(rbind, lapply(names(results), function(site) {
+  build_growth_curve_data(results[[site]], site)
+}))
+
+if (is.null(growth_data) || nrow(growth_data) == 0) {
+  stop("No growth data found.")
+}
+
+pith_category_list <- lapply(names(site_configs), function(site) {
+  df <- get_pith_category(site_configs[[site]])
+  if (is.null(df)) return(NULL)
+  df$Site <- site
+  df
+})
+pith_category <- do.call(rbind, Filter(Negate(is.null), pith_category_list))
+
+# Merge by Site AND Sample together, not by Sample alone: sample codes
+# (from rename_core(), e.g. "01A PIGL") are assigned independently per
+# site and are NOT unique across the whole dataset - the same short
+# name can occur at several different sites. Merging by Sample alone
+# would silently create a many-to-many join wherever names collide
+# across sites, corrupting both the row count and the assigned pith
+# category (this was caught downstream as a crash in the per-tree
+# smoothing step, but here it would have failed silently).
+growth_data <- merge(growth_data, pith_category, by = c("Site", "Sample"), all.x = TRUE)
+growth_data$Pith_category[is.na(growth_data$Pith_category)] <- "No pith information"
+
+cat("Total number of trees:", nrow(unique(growth_data[, c("Site", "Sample")])), "\n")
+
+# Number of trees per site and pith category (all three categories always
+# present as columns), saved as CSV and shown as a table.
+tree_cats <- unique(growth_data[, c("Site", "Sample", "Pith_category")])
+cat_levels <- c("Pith reached", "Pith estimated", "No pith information")
+pith_counts_tab <- table(
+  Site = tree_cats$Site,
+  Category = factor(tree_cats$Pith_category, levels = cat_levels)
+)
+pith_counts <- data.frame(
+  "Site" = rownames(pith_counts_tab),
+  as.data.frame.matrix(pith_counts_tab),
+  "Total" = as.integer(rowSums(pith_counts_tab)),
+  check.names = FALSE,
+  row.names   = NULL
+)
+
+write.csv(pith_counts,
+          file.path(tab_dir, "growth_pith_category_counts.csv"),
+          row.names = FALSE, quote = FALSE)
+
+knitr::kable(
+  pith_counts,
+  row.names = FALSE,
+  caption   = "Number of trees per site by pith category.",
+  format    = "latex",
+  booktabs  = TRUE,
+  longtable = FALSE
+)
+```
+
+# Zuwachskurven je Standort
+
+Für jeden Standort mit finaler Masterchronologie wird eine eigene, eigenständige Abbildung erzeugt. Farbschema: **grün** = Kern direkt getroffen ("Pith reached"), **orange** = Pith-Schätzung vorhanden ("Pith estimated"), **blau** = keine Pith-Information ("No pith information"). Zusätzlich wird pro Standort eine **fette schwarze Kurve** ergänzt, die den allgemeinen Wachstumsverlauf zeigt. Dafür wurde eine **robuste LOESS-Glättung** (lokal gewichtete Regression, `family = "symmetric"`) über alle Bäume eines Standorts gemeinsam verwendet. Diese Glättung hat bewusst keine Jahr-zu-Jahr-Zacken (im Gegensatz zu einer reinen Mittelwert-/Medianlinie je Alter) und gewichtet einzelne Ausreißerpunkte automatisch herunter, statt sie gleichwertig einzubeziehen.
+
+```{r}
+#| label: funktion-fit-wachstumstrend
+# Fits a robust LOESS smooth (family = "symmetric", which down-weights
+# outlying points via iterative re-weighting) to all raw (Age, Width_mm)
+# points of a site pooled across trees. Returns a smooth curve without
+# year-to-year ups and downs, evaluated on a regular grid across the
+# site's observed age range. Falls back to NULL (with a message) if
+# there are too few distinct ages to fit a LOESS model.
+fit_growth_trend <- function(site_data, span = 0.75) {
+  if (length(unique(site_data$Age)) < 5) {
+    message("Too few distinct age values for a LOESS smooth: ",
+            unique(site_data$Site))
+    return(NULL)
+  }
+  fit <- tryCatch(
+    loess(Width_mm ~ Age, data = site_data, span = span, degree = 2, family = "symmetric"),
+    error = function(e) NULL
+  )
+  if (is.null(fit)) return(NULL)
+
+  age_grid <- seq(min(site_data$Age), max(site_data$Age), length.out = 200)
+  data.frame(Age = age_grid, Width_mm = predict(fit, newdata = data.frame(Age = age_grid)))
+}
+```
+
+## Wie Trendkurve berechnet wird
+
+Die dicke schwarze Kurve ist **kein** einfacher arithmetischer Mittelwert oder Median je Alter, sondern das Ergebnis einer **lokalen robusten Regression (LOESS)**:
+
+-   Für jeden Punkt der Kurve wird **nicht** global über alle Daten gemittelt, sondern nur ein lokales **Zeitfenster** um diesen Alterswert herum betrachtet. Die Fensterbreite wird über `span = 0.75` gesteuert. D. h. für jeden Punkt fließen die 75 % der (Alter, Ringbreite)-Datenpunkte ein, die diesem Alter am nächsten liegen (über alle Bäume des Standorts gepoolt).
+-   Innerhalb dieses Fensters wird eine **gewichtete quadratische Regression** gerechnet (`degree = 2`): Punkte näher am Zielalter erhalten mehr Gewicht als weiter entfernte.
+-   Das Ganze läuft **iterativ robust** (`family = "symmetric"`): Nach einer ersten Anpassung werden Punkte, die stark von der Kurve abweichen (potenzielle Ausreißer), automatisch herunter gewichtet und die Regression neu gerechnet. Dadurch ziehen einzelne extreme Messwerte die Kurve nicht so stark wie bei einer normalen Regression oder einem einfachen Mittelwert.
+-   Das Ergebnis wird auf einem feinen, gleichmäßigen Raster über den gesamten beobachteten Altersbereich ausgewertet (200 Stützstellen), wodurch eine glatte, durchgezogene Linie ohne Jahr-zu-Jahr-Zacken entsteht.
+
+Kurz: Es ist eine **geglättete, ausreißerrobuste Trendlinie**, keine einfache Mittelwertbildung und zeigt den "Wachstumstrend", nicht den "Mittelwert".
+
+```{r}
+#| label: fig-Zuwachskurven-je-standort
+#| results: asis
+pith_colours <- c(
+  "Pith reached"                     = "forestgreen",
+  "Pith estimated"                   = "darkorange",
+  "No pith information"              = "steelblue",
+  "Growth trend (robust smoothing)"  = "black"
+)
+
+# Each site's plot is saved as its own standalone image file and
+# embedded via plain markdown image syntax (see comment above on why
+# combined figure panels are avoided). Images are saved to a relative
+# subfolder next to this .qmd file rather than tempdir(): on Windows,
+# tempdir() paths use backslashes, which get misinterpreted as escape
+# characters when embedded directly into markdown/LaTeX image syntax,
+# corrupting the path (this caused the earlier "Unable to load picture"
+# compile error). Forward slashes are enforced explicitly for the
+# embedded path regardless of OS.
+embed_dir <- "wachstum_figures"
+if (!dir.exists(embed_dir)) dir.create(embed_dir, recursive = TRUE)
+
+for (site in sort(unique(growth_data$Site))) {
+  site_data <- growth_data[growth_data$Site == site, ]
+  trend_data <- fit_growth_trend(site_data)
+
+  p <- ggplot(site_data, aes(x = Age, y = Width_mm, group = Sample, colour = Pith_category)) +
+    geom_line(linewidth = 0.4, alpha = 0.75)
+
+  if (!is.null(trend_data)) {
+    p <- p + geom_line(
+      data = trend_data,
+      aes(x = Age, y = Width_mm, colour = "Growth trend (robust smoothing)"),
+      inherit.aes = FALSE, linewidth = 1.4
+    )
+  }
+
+  p <- p +
+    scale_colour_manual(name = NULL, values = pith_colours, breaks = names(pith_colours)) +
+    labs(
+      title = paste("Radial increment curve -", site),
+      x = "Cambial age (years since pith)",
+      y = "Radial increment (mm/year)"
+    ) +
+    theme_classic(base_size = 9) +
+    theme(legend.position = "bottom", legend.text = element_text(size = 7))
+
+  # Copy for embedding in this document (lower resolution)
+  img_path_fs <- file.path(embed_dir, paste0("wachstum_", site, ".png"))
+  ggsave(img_path_fs, plot = p, width = 6.3, height = 4.2, units = "in", dpi = 150)
+
+  # Final figure files (PNG 300 dpi + PDF) in the results folder
+  save_ggplot_final(p, paste0("growth_curve_raw_", site), width = 6.3, height = 4.2)
+
+  if (!file.exists(img_path_fs)) {
+    stop("Image was not saved: ", img_path_fs)
+  }
+
+  # Forward slashes for the path embedded in markdown, regardless of OS.
+  img_path_md <- gsub("\\\\", "/", img_path_fs)
+
+  # Blank lines before/after are required so pandoc treats this as its
+  # own standalone paragraph/image, not glued to the previous one.
+  cat(sprintf("\n\n![Growth curve %s](%s){width=6.3in}\n\n", site, img_path_md))
+}
+```
+
+# Zuwachskurven je Standort — geglättete Einzelbaumkurven
+
+Hier wird dieselbe robuste LOESS-Glättung, die oben für die dicke schwarze Standortkurve verwendet wurde, **zusätzlich auf jeden einzelnen Baum** angewendet, also statt der rohen, verrauschten Jahreswerte wird pro Baum eine eigene geglättete Trendlinie berechnet. Das Farbschema bleibt identisch (grün = Kern direkt getroffen, orange = Pith-Schätzung vorhanden, blau = keine Pith-Information), und die dicke schwarze Standortkurve (Glättung über alle Bäume gepoolt) bleibt zum Vergleich weiterhin in der Abbildung.
+
+**Hinweis:** Für die Einzelbaum-Glättung werden naturgemäß weniger Datenpunkte je Kurve verwendet als für die gepoolte Standortkurve. Bei Bäumen mit sehr wenigen unterschiedlichen Altersstufen (\< 5) ist keine sinnvolle LOESS-Anpassung möglich; solche Bäume werden in dieser zweiten Abbildungsserie ausgelassen (in der ersten Serie mit den rohen Kurven sind sie weiterhin enthalten).
+
+```{r}
+#| label: funktion-fit-einzelbaum-trend
+# Same robust LOESS approach as fit_growth_trend(), but fit separately
+# per tree instead of pooled across the whole site.
+fit_individual_tree_trend <- function(tree_data, span = 0.75, min_points = 5) {
+  if (length(unique(tree_data$Age)) < min_points) return(NULL)
+  fit <- tryCatch(
+    loess(Width_mm ~ Age, data = tree_data, span = span, degree = 2, family = "symmetric"),
+    error = function(e) NULL
+  )
+  if (is.null(fit)) return(NULL)
+
+  age_grid <- seq(min(tree_data$Age), max(tree_data$Age), length.out = 100)
+  data.frame(Age = age_grid, Width_mm = predict(fit, newdata = data.frame(Age = age_grid)))
+}
+```
+
+```{r}
+#| label: wachstumsdaten-geglaettet-zusammenfuehren
+smoothed_tree_list <- lapply(
+  split(growth_data, list(growth_data$Site, growth_data$Sample), drop = TRUE),
+  function(tree_df) {
+    trend <- fit_individual_tree_trend(tree_df)
+    if (is.null(trend)) return(NULL)
+    trend$Sample        <- unique(tree_df$Sample)
+    trend$Site           <- unique(tree_df$Site)
+    trend$Pith_category  <- unique(tree_df$Pith_category)
+    trend
+  }
+)
+growth_data_smoothed <- do.call(rbind, Filter(Negate(is.null), smoothed_tree_list))
+
+cat("Trees with successful individual-tree smoothing:",
+    nrow(unique(growth_data_smoothed[, c("Site", "Sample")])), "of",
+    nrow(unique(growth_data[, c("Site", "Sample")])), "\n")
+```
+
+```{r}
+#| label: fig-wachstumskurven-geglaettet-je-standort
+#| results: asis
+fig_dir_smoothed <- "wachstum_figures_geglaettet"
+if (!dir.exists(fig_dir_smoothed)) dir.create(fig_dir_smoothed, recursive = TRUE)
+
+for (site in sort(unique(growth_data$Site))) {
+  site_data_smoothed <- growth_data_smoothed[growth_data_smoothed$Site == site, ]
+  site_data_raw       <- growth_data[growth_data$Site == site, ]
+  trend_data           <- fit_growth_trend(site_data_raw)
+
+  if (nrow(site_data_smoothed) == 0) {
+    message("No smoothed individual-tree curves for site ", site, " - skipped.")
+    next
+  }
+
+  p <- ggplot(site_data_smoothed, aes(x = Age, y = Width_mm, group = Sample, colour = Pith_category)) +
+    geom_line(linewidth = 0.5, alpha = 0.85)
+
+  if (!is.null(trend_data)) {
+    p <- p + geom_line(
+      data = trend_data,
+      aes(x = Age, y = Width_mm, colour = "Growth trend (robust smoothing)"),
+      inherit.aes = FALSE, linewidth = 1.4
+    )
+  }
+
+  p <- p +
+    scale_colour_manual(name = NULL, values = pith_colours, breaks = names(pith_colours)) +
+    labs(
+      title = paste("Smoothed radial increment curve -", site),
+      x = "Cambial age (years since pith)",
+      y = "radial increment (mm/year, smoothed)"
+    ) +
+    theme_classic(base_size = 9) +
+    theme(legend.position = "bottom", legend.text = element_text(size = 7))
+
+  img_path_fs <- file.path(fig_dir_smoothed, paste0("wachstum_geglaettet_", site, ".png"))
+  ggsave(img_path_fs, plot = p, width = 6.3, height = 4.2, units = "in", dpi = 150)
+
+  # Final figure files (PNG 300 dpi + PDF) in the results folder
+  save_ggplot_final(p, paste0("growth_curve_smoothed_", site), width = 6.3, height = 4.2)
+
+  if (!file.exists(img_path_fs)) {
+    stop("Image was not saved: ", img_path_fs)
+  }
+
+  img_path_md <- gsub("\\\\", "/", img_path_fs)
+  cat(sprintf("\n\n![Smoothed growth curve %s](%s){width=6.3in}\n\n", site, img_path_md))
+}
+```
+
+# Kumulatives Wachstum (Durchmesser über Kambialalter)
+
+Aus den rohen Ringbreiten (`growth_data`, Radialzuwachs in mm/Jahr) wird je Baum der **kumulative Radius** (`cumsum()` über das Kambialalter) berechnet. Der **Durchmesser** ergibt sich als 2 × Radius (Annahme: rotationssymmetrischer Stamm). Die Abbildungen zeigen je Standort eine Kurve pro Baum (Farbe = Pith-Status) und eine fette schwarze Kurve für den „mittleren Baum“.
+
+Der mittlere Baum wird **nicht** als Mittelwert der kumulativen Einzelkurven berechnet, weil dieser Mittelwert springt, sobald ein Baum aus der Stichprobe ausscheidet. Stattdessen wird der mittlere Zuwachs je Kambialalter bestimmt und anschließend aufsummiert. Die Kurve endet bei dem Alter, ab dem weniger als `min_n` Bäume beitragen.
+
+```{r}
+#| label: kumulatives-wachstum-berechnen
+# Cumulative radius and diameter per tree. growth_data holds raw radial
+# increments (mm/year) by cambial age; age 0 = innermost available year.
+growth_data <- growth_data[order(growth_data$Site, growth_data$Sample, growth_data$Age), ]
+
+growth_data$Radius_mm <- ave(
+  growth_data$Width_mm,
+  growth_data$Site, growth_data$Sample,
+  FUN = cumsum
+)
+growth_data$Diameter_mm <- 2 * growth_data$Radius_mm
+
+# Check: cumsum() is only correct if each tree has consecutive ages
+# (no internal NA years that were dropped in build_growth_curve_data()).
+gap_check <- aggregate(Age ~ Site + Sample, data = growth_data,
+                       FUN = function(a) any(diff(a) != 1))
+cat("Trees with gaps in the age sequence:", sum(gap_check$Age), "of", nrow(gap_check), "\n")
+```
+
+```{r}
+#| label: funktion-mittlerer-durchmesser
+# "Mean tree": mean radial increment per cambial age, cumulated to a
+# diameter. Truncated at the first age where fewer than min_n trees
+# contribute, so the curve is not driven by one or two remaining trees.
+build_mean_diameter <- function(site_data, min_n = 3) {
+  mean_inc <- aggregate(Width_mm ~ Age, data = site_data, FUN = mean)
+  n_trees  <- aggregate(Sample ~ Age, data = site_data,
+                        FUN = function(x) length(unique(x)))
+  names(n_trees)[names(n_trees) == "Sample"] <- "N_trees"
+
+  d <- merge(mean_inc, n_trees, by = "Age")
+  d <- d[order(d$Age), ]
+  d <- d[cumsum(d$N_trees < min_n) == 0, ]   # stop at first age with n < min_n
+  if (nrow(d) == 0) return(NULL)
+
+  d$Diameter_mm <- 2 * cumsum(d$Width_mm)
+  d
+}
+```
+
+```{r}
+#| label: fig-kumulativer-durchmesser-je-standort
+#| results: asis
+min_n_mean <- 3
+mean_label <- paste0("Mean tree (n >= ", min_n_mean, " trees)")
+
+diam_colours <- c(
+  "Pith reached"        = "forestgreen",
+  "Pith estimated"      = "darkorange",
+  "No pith information" = "steelblue"
+)
+diam_colours[mean_label] <- "black"
+
+fig_dir_diam <- "wachstum_figures_durchmesser"
+if (!dir.exists(fig_dir_diam)) dir.create(fig_dir_diam, recursive = TRUE)
+
+for (site in sort(unique(growth_data$Site))) {
+  site_data <- growth_data[growth_data$Site == site, ]
+  mean_data <- build_mean_diameter(site_data, min_n = min_n_mean)
+
+  p <- ggplot(site_data, aes(x = Age, y = Diameter_mm,
+                             group = Sample, colour = Pith_category)) +
+    geom_line(linewidth = 0.4, alpha = 0.75)
+
+  if (!is.null(mean_data)) {
+    p <- p + geom_line(
+      data = mean_data,
+      aes(x = Age, y = Diameter_mm, colour = mean_label),
+      inherit.aes = FALSE, linewidth = 1.4
+    )
+  }
+
+  p <- p +
+    scale_colour_manual(name = NULL, values = diam_colours,
+                        breaks = names(diam_colours)) +
+    labs(
+      title = paste("Cumulative diameter growth -", site),
+      x = "Cambial age (years since pith)",
+      y = "Cumulative diameter (mm)"
+    ) +
+    theme_classic(base_size = 9) +
+    theme(legend.position = "bottom", legend.text = element_text(size = 7))
+
+  img_path_fs <- file.path(fig_dir_diam, paste0("wachstum_durchmesser_", site, ".png"))
+  ggsave(img_path_fs, plot = p, width = 6.3, height = 4.2, units = "in", dpi = 150)
+
+  # Final figure files (PNG 300 dpi + PDF) in the results folder
+  save_ggplot_final(p, paste0("growth_diameter_", site), width = 6.3, height = 4.2)
+
+  if (!file.exists(img_path_fs)) {
+    stop("Image was not saved: ", img_path_fs)
+  }
+
+  img_path_md <- gsub("\\\\", "/", img_path_fs)
+  cat(sprintf("\n\n![Cumulative diameter growth %s](%s){width=6.3in}\n\n", site, img_path_md))
+}
+```
+
+# Stichprobengröße je Alter
+
+Diese Diagnose-Abbildungen zeigen, wie viele Bäume je Kambialalter noch zur Kurve beitragen.
+
+```{r}
+#| label: funktion-stichprobengroesse
+# For a given site's raw growth data, counts how many distinct trees
+# have a data point at each cambial age.
+build_sample_size_data <- function(site_data) {
+  aggregate(Sample ~ Age, data = site_data, FUN = function(x) length(unique(x)))
+}
+```
+
+```{r}
+#| label: fig-stichprobengroesse-je-standort
+#| results: asis
+fig_dir_n <- "wachstum_figures_stichprobengroesse"
+if (!dir.exists(fig_dir_n)) dir.create(fig_dir_n, recursive = TRUE)
+
+for (site in sort(unique(growth_data$Site))) {
+  site_data <- growth_data[growth_data$Site == site, ]
+  n_data <- build_sample_size_data(site_data)
+  names(n_data)[names(n_data) == "Sample"] <- "N_trees"
+
+  p <- ggplot(n_data, aes(x = Age, y = N_trees)) +
+    geom_line(colour = "black", linewidth = 0.8) +
+    geom_point(colour = "black", size = 0.8) +
+    labs(
+      title = paste("Sample size by age -", site),
+      x = "Cambial age (years since pith)",
+      y = "Number of contributing trees"
+    ) +
+    theme_classic(base_size = 9)
+
+  img_path_fs <- file.path(fig_dir_n, paste0("stichprobengroesse_", site, ".png"))
+  ggsave(img_path_fs, plot = p, width = 6.3, height = 3.2, units = "in", dpi = 150)
+
+  # Final figure files (PNG 300 dpi + PDF) in the results folder
+  save_ggplot_final(p, paste0("growth_sample_size_", site), width = 6.3, height = 3.2)
+
+  if (!file.exists(img_path_fs)) {
+    stop("Image was not saved: ", img_path_fs)
+  }
+
+  img_path_md <- gsub("\\\\", "/", img_path_fs)
+  cat(sprintf("\n\n![Sample size by age %s](%s){width=6.3in}\n\n", site, img_path_md))
+}
+```
+
+# Korrelation der Inkrementkurven: alle Bäume, oberes und unteres Drittel
+
+Für jeden Standort wird die Ähnlichkeit der **Inkrementkurven** (rohe Ringbreiten über dem Kambialalter, ausgerichtet nach Kambialalter) als **mittlere paarweise Pearson-Korrelation** bestimmt, und zwar
+
+-   für **alle Bäume** des Standorts,
+-   für das **obere Drittel** (die Bäume mit dem größten Durchmesser bei gleichem Kambialalter, als Proxy für dominante Bäume) und
+-   für das **untere Drittel** (die Bäume mit dem kleinsten Durchmesser bei gleichem Kambialalter, als Proxy für unterdrückte Bäume).
+
+**Einteilung in Drittel:** Die Bäume eines Standorts werden nach ihrem kumulativen Durchmesser bei einem gemeinsamen Referenz-Kambialalter sortiert (siehe Kapitel zum kumulativen Wachstum). Das Referenzalter ist `rank_age_diam` (50 Jahre), höchstens aber das Alter, das noch mindestens 75 % der Bäume des Standorts erreichen. Bäume, die das Referenzalter nicht erreichen, werden nicht eingeteilt, gehen aber in „alle Bäume“ ein. Jede Gruppe umfasst etwa ein Drittel der einteilbaren Bäume, mindestens aber 2 Bäume. Bei weniger als 4 einteilbaren Bäumen ist keine Einteilung möglich (Ausgabe `NA`). Die Korrelation selbst wird auf den Inkrementkurven berechnet, weil kumulative Kurven konstruktionsbedingt hoch korrelieren (siehe nächstes Kapitel). Dieselbe Einteilung wird für die Abbildungen im nächsten Kapitel verwendet.
+
+**Hinweis zur Interpretation:** Durchmesser und Ringbreite sind nur Proxys für die soziale Stellung eines Baums: Starkes Wachstum bedeutet nicht automatisch eine dominante Kronenposition. Die Einteilung beruht auf dem Jugendwachstum und enthält geschätzte Innenringe (Pith-Schätzung). Die Interserienkorrelation ist zudem nur ein indirekter Hinweis auf Konkurrenz. Unterschiede zwischen oberem und unterem Drittel können auf eine unterschiedliche Konkurrenzsituation hindeuten, ersetzen aber keine Konkurrenzanalyse auf Basis von Baumgröße, Kronenposition und Nachbarschaft. Die Gruppen sind klein, die Werte sind daher beschreibend zu verstehen und nicht als getesteter Unterschied.
+
+```{r}
+#| label: korrelation-hilfsfunktionen
+# Settings and helper functions shared by this chapter and the next one.
+min_overlap_curves <- 30    # minimum number of common cambial ages per pair
+rank_age_diam      <- 50    # maximum reference age for ranking by diameter
+rank_quantile      <- 0.25  # reference age <= age reached by (1 - this) of trees
+
+# Mean pairwise correlation of the columns of an age x tree matrix,
+# only for pairs with at least min_overlap common ages.
+pairwise_mean_r <- function(m, min_overlap = 30) {
+  if (ncol(m) < 2) return(c(mean_r = NA_real_, n_pairs = 0))
+  obs     <- (!is.na(m)) * 1
+  overlap <- crossprod(obs)
+  cm      <- suppressWarnings(cor(m, use = "pairwise.complete.obs"))
+  cm[overlap < min_overlap] <- NA
+  pr <- cm[lower.tri(cm)]
+  c(mean_r  = if (all(is.na(pr))) NA_real_ else mean(pr, na.rm = TRUE),
+    n_pairs = sum(!is.na(pr)))
+}
+
+# Shared classification used by ALL following chapters: ranks the trees
+# of a site by cumulative diameter at a common reference age and assigns
+# upper / middle / lower third. Reference age = rank_age_diam, but not
+# higher than the age reached by at least 75 % of the site's trees.
+# Trees not reaching it are "Not ranked". With fewer than 4 ranked
+# trees nobody is classified.
+assign_diam_groups <- function(site_data) {
+  d <- tapply(site_data$Diameter_mm,
+              list(site_data$Age, site_data$Sample),
+              FUN = mean)
+  ages    <- as.numeric(rownames(d))
+  max_age <- apply(d, 2, function(x) max(ages[!is.na(x)]))
+  ref_age <- min(rank_age_diam,
+                 floor(quantile(max_age, rank_quantile, names = FALSE)))
+
+  idx   <- match(ref_age, ages)
+  d_ref <- if (is.na(idx)) rep(NA_real_, ncol(d)) else d[idx, ]
+  names(d_ref) <- colnames(d)
+
+  ranked <- names(sort(d_ref, decreasing = TRUE))   # NA values are dropped
+  grp <- setNames(rep("Not ranked", ncol(d)), colnames(d))
+  if (length(ranked) >= 4) {
+    n3 <- max(2, round(length(ranked) / 3))
+    grp[ranked]                   <- "Middle third"
+    grp[ranked[seq_len(n3)]]      <- "Upper third"
+    grp[rev(ranked)[seq_len(n3)]] <- "Lower third"
+  }
+
+  list(
+    groups  = data.frame(Sample = names(grp), Group = unname(grp),
+                         stringsAsFactors = FALSE),
+    ref_age = ref_age,
+    d_ref   = d_ref,
+    n_rank  = length(ranked)
+  )
+}
+
+# Mean pairwise correlation of a matrix (rows = age, columns = trees),
+# for all trees and for the upper / lower third defined by diameter.
+cor_by_third <- function(site, m, gi) {
+  n_trees <- ncol(m)
+  r_all   <- pairwise_mean_r(m, min_overlap_curves)
+
+  upper <- gi$groups$Sample[gi$groups$Group == "Upper third"]
+  lower <- gi$groups$Sample[gi$groups$Group == "Lower third"]
+
+  r_upper <- r_lower <- c(mean_r = NA_real_, n_pairs = 0)
+  if (length(upper) >= 2) r_upper <- pairwise_mean_r(m[, upper, drop = FALSE], min_overlap_curves)
+  if (length(lower) >= 2) r_lower <- pairwise_mean_r(m[, lower, drop = FALSE], min_overlap_curves)
+
+  data.frame(
+    Site     = site,
+    N_trees  = n_trees,
+    Ref_age  = gi$ref_age,
+    N_ranked = gi$n_rank,
+    R_all    = unname(r_all["mean_r"]),
+    N_upper  = length(upper),
+    R_upper  = unname(r_upper["mean_r"]),
+    N_lower  = length(lower),
+    R_lower  = unname(r_lower["mean_r"]),
+    Diff     = unname(r_upper["mean_r"] - r_lower["mean_r"]),
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+```{r}
+#| label: zuwachskurven-korrelation-drittel
+calc_curve_cor_by_third <- function(site, site_data) {
+  # Matrix of increments: rows = cambial age, columns = trees
+  m <- tapply(site_data$Width_mm,
+              list(site_data$Age, site_data$Sample),
+              FUN = mean)
+  if (ncol(m) < 2) return(NULL)
+  cor_by_third(site, m, assign_diam_groups(site_data))
+}
+
+curve_third_table <- do.call(rbind, lapply(sort(unique(growth_data$Site)), function(site) {
+  calc_curve_cor_by_third(site, growth_data[growth_data$Site == site, ])
+}))
+
+curve_third_cols <- c("Site", "N trees", "Ref. age", "N ranked", "r all",
+                      "N upper", "r upper", "N lower", "r lower",
+                      "Diff. (upper - lower)")
+
+# Save as CSV (same column names as shown in the PDF, rounded)
+curve_third_export <- round_numeric(curve_third_table)
+names(curve_third_export) <- curve_third_cols
+write.csv(curve_third_export,
+          file.path(tab_dir, "growth_curve_correlation_thirds.csv"),
+          row.names = FALSE, quote = FALSE)
+
+knitr::kable(
+  curve_third_table,
+  row.names = FALSE,
+  col.names = curve_third_cols,
+  digits    = 2,
+  caption   = "Mean pairwise correlation of raw increment curves (ring width by cambial age) within each site: all trees, upper third and lower third. Thirds are defined by cumulative diameter at the reference age (50 years or, if lower, the age reached by at least 75 percent of the trees of the site). Trees not reaching the reference age are not ranked but are included in the all-trees correlation. Ring width and diameter are only proxies for social position, and inter-series correlation is only an indirect indicator of competition.",
+  format    = "latex",
+  booktabs  = TRUE,
+  longtable = FALSE
+)
+```
+
+# Korrelation der Wachstumskurven: alle Bäume, oberes und unteres Drittel
+
+Für jeden Standort wird die Ähnlichkeit der **Wachstumskurven** (kumulativer Durchmesser über dem Kambialalter, siehe Kapitel zum kumulativen Wachstum) als mittlere paarweise Pearson-Korrelation bestimmt: für alle Bäume des Standorts, für das obere Drittel (größter Durchmesser bei gleichem Kambialalter) und für das untere Drittel (kleinster Durchmesser bei gleichem Kambialalter).
+
+**Einteilung in Drittel:** Die Einteilung ist dieselbe wie im vorigen Kapitel (Funktion `assign_diam_groups()`). Die Bäume werden nach ihrem Durchmesser bei einem Referenz-Kambialalter sortiert. Das Referenzalter ist `rank_age_diam` (50 Jahre), höchstens aber das Alter, das noch mindestens 75 % der Bäume des Standorts erreichen. So bleibt auch bei Standorten mit jungen Bäumen (z. B. EN22037, EN24114) der Großteil der Bäume einteilbar. Bäume, die das Referenzalter nicht erreichen, werden nicht eingeteilt, gehen aber in „alle Bäume“ ein.
+
+**Hinweis:** Kumulative Kurven sind monoton steigend. Die Korrelationen liegen daher konstruktionsbedingt nahe 1 und sagen wenig über die Ähnlichkeit des Wachstumsverlaufs aus. Die Werte sind vor allem im Vergleich zwischen den Gruppen und Standorten zu lesen. Für die Frage, ob Bäume gleichartig auf Umweltsignale reagieren, sind die Inkrementkurven aussagekräftiger.
+
+```{r}
+#| label: wachstumskurven-korrelation-drittel
+calc_diam_cor_by_third <- function(site, site_data) {
+  # Matrix of cumulative diameter: rows = cambial age, columns = trees
+  d <- tapply(site_data$Diameter_mm,
+              list(site_data$Age, site_data$Sample),
+              FUN = mean)
+  if (ncol(d) < 2) return(NULL)
+  cor_by_third(site, d, assign_diam_groups(site_data))
+}
+
+diam_third_table <- do.call(rbind, lapply(sort(unique(growth_data$Site)), function(site) {
+  calc_diam_cor_by_third(site, growth_data[growth_data$Site == site, ])
+}))
+
+diam_third_cols <- curve_third_cols
+
+# Save as CSV (same column names as shown in the PDF, rounded)
+diam_third_export <- round_numeric(diam_third_table)
+names(diam_third_export) <- diam_third_cols
+write.csv(diam_third_export,
+          file.path(tab_dir, "growth_diameter_correlation_thirds.csv"),
+          row.names = FALSE, quote = FALSE)
+
+knitr::kable(
+  diam_third_table,
+  row.names = FALSE,
+  col.names = diam_third_cols,
+  digits = 2,
+  caption = "Mean pairwise correlation of cumulative diameter curves within each site: all trees, upper third (largest diameter at the reference age) and lower third (smallest diameter at the reference age). The reference age is 50 years or, if lower, the age reached by at least 75 percent of the trees of the site. Trees not reaching the reference age are not ranked but are included in the all-trees correlation. Cumulative curves increase monotonically, so correlations are high by construction.",
+  format = "latex",
+  booktabs = TRUE,
+  longtable = FALSE
+)
+```
+
+## Abbildungen: Wachstumskurven nach Drittel
+
+Je Standort zwei Abbildungen: (A) Kurven nach Drittel eingefärbt, (B) zusätzlich mit geschweiften Klammern, die den Durchmesserbereich von oberem und unterem Drittel am Referenzalter (gestrichelte Linie) markieren.
+
+```{r}
+#| label: fig-wachstumskurven-drittel-je-standort
+#| results: asis
+
+# ---- Curly brace as a path ---------------------------------------------
+# Vertical brace "}" spanning y_min..y_max: both ends sit at x0, the two
+# straight shafts at x0 + depth/2, the tip at x0 + depth (pointing right).
+make_brace <- function(x0, y_min, y_max, depth, n = 60, k = 12) {
+  S <- function(v) {                         # smooth step 0..1
+    v   <- pmin(pmax(v, 0), 1)
+    lo  <- 1 / (1 + exp(k * 0.5))
+    hi  <- 1 / (1 + exp(-k * 0.5))
+    (1 / (1 + exp(-k * (v - 0.5))) - lo) / (hi - lo)
+  }
+  # x-offset along one half (u = 0 at the end, u = 1 at the tip)
+  half_off <- function(u) depth / 2 * S(u / 0.3) + depth / 2 * S((u - 0.7) / 0.3)
+
+  y_mid <- (y_min + y_max) / 2
+  u     <- seq(0, 1, length.out = n)
+  lower <- data.frame(x = x0 + half_off(u),
+                      y = y_min + u * (y_mid - y_min))
+  upper <- data.frame(x = x0 + half_off(rev(u)),
+                      y = y_mid + u * (y_max - y_mid))
+  rbind(lower, upper[-1, ])
+}
+
+# ---- Settings ----------------------------------------------------------
+group_levels  <- c("Not ranked", "Middle third", "Lower third", "Upper third")
+group_colours <- c("Not ranked"   = "grey80",
+                   "Middle third" = "grey55",
+                   "Lower third"  = "firebrick",
+                   "Upper third"  = "royalblue4")
+
+fig_dir_thirds <- "wachstum_figures_drittel"
+if (!dir.exists(fig_dir_thirds)) dir.create(fig_dir_thirds, recursive = TRUE)
+
+# ---- Loop over sites ---------------------------------------------------
+for (site in sort(unique(growth_data$Site))) {
+  site_data <- growth_data[growth_data$Site == site, ]
+  gi        <- assign_diam_groups(site_data)
+
+  site_data <- merge(site_data, gi$groups, by = "Sample", all.x = TRUE)
+  site_data$Group <- factor(site_data$Group, levels = group_levels)
+  # Upper/lower thirds are drawn last so they lie on top
+  site_data <- site_data[order(site_data$Group, site_data$Sample, site_data$Age), ]
+
+  # Legend: only groups that actually occur, with tree counts
+  n_grp      <- table(factor(gi$groups$Group, levels = group_levels))
+  used       <- group_levels[n_grp > 0]
+  leg_labels <- paste0(group_levels, " (n = ", as.integer(n_grp), ")")
+  names(leg_labels) <- group_levels
+
+  base_plot <- function(title, subtitle = NULL, lw = 0.5, alpha = 0.85) {
+    ggplot(site_data, aes(x = Age, y = Diameter_mm, group = Sample, colour = Group)) +
+      geom_line(linewidth = lw, alpha = alpha) +
+      geom_vline(xintercept = gi$ref_age, linetype = "dashed", colour = "grey40") +
+      scale_colour_manual(name = NULL, values = group_colours,
+                          breaks = used, labels = unname(leg_labels[used])) +
+      labs(title = title, subtitle = subtitle,
+           x = "Cambial age (years since pith)",
+           y = "Cumulative diameter (mm)") +
+      theme_classic(base_size = 9) +
+      theme(legend.position = "bottom", legend.text = element_text(size = 7))
+  }
+
+  # ---- Figure A: curves coloured by third ------------------------------
+  pA <- base_plot(
+    title    = paste("Cumulative diameter growth by third -", site),
+    subtitle = paste0("Ranking at cambial age ", gi$ref_age, " (dashed line)")
+  )
+
+  # ---- Figure B: same, with curly braces at the reference age ----------
+  pB <- base_plot(
+    title    = paste("Grouping at reference age -", site),
+    subtitle = paste0("Braces span the diameter range of each third at age ",
+                      gi$ref_age),
+    lw = 0.4, alpha = 0.6
+  ) +
+    scale_x_continuous(expand = expansion(mult = c(0.02, 0.25)))
+
+  x_max   <- max(site_data$Age)
+  depth   <- 0.04 * x_max
+  brace_x <- gi$ref_age + 0.01 * x_max
+
+  for (g in c("Upper third", "Lower third")) {
+    smp <- gi$groups$Sample[gi$groups$Group == g]
+    if (length(smp) < 2) next
+    rg <- range(gi$d_ref[smp], na.rm = TRUE)
+    if (rg[1] == rg[2]) next
+
+    brace_df <- make_brace(brace_x, rg[1], rg[2], depth)
+    label_df <- data.frame(x = brace_x + depth + 0.01 * x_max,
+                           y = mean(rg), lab = g)
+    pB <- pB +
+      geom_path(data = brace_df, aes(x = x, y = y),
+                colour = group_colours[[g]], linewidth = 0.8,
+                inherit.aes = FALSE) +
+      geom_text(data = label_df, aes(x = x, y = y, label = lab),
+                colour = group_colours[[g]], size = 2.5, hjust = 0,
+                inherit.aes = FALSE)
+  }
+
+  # ---- Save: embedded copies (150 dpi) + final files (300 dpi PNG, PDF) -
+  pathA <- file.path(fig_dir_thirds, paste0("drittel_farbe_",   site, ".png"))
+  pathB <- file.path(fig_dir_thirds, paste0("drittel_klammer_", site, ".png"))
+  ggsave(pathA, plot = pA, width = 6.3, height = 4.2, units = "in", dpi = 150)
+  ggsave(pathB, plot = pB, width = 6.3, height = 4.2, units = "in", dpi = 150)
+  save_ggplot_final(pA, paste0("growth_diameter_thirds_",       site), 6.3, 4.2)
+  save_ggplot_final(pB, paste0("growth_diameter_thirds_brace_", site), 6.3, 4.2)
+
+  cat(sprintf("\n\n![Diameter growth by third %s](%s){width=6.3in}\n\n",
+              site, gsub("\\\\", "/", pathA)))
+  cat(sprintf("\n\n![Diameter growth with braces %s](%s){width=6.3in}\n\n",
+              site, gsub("\\\\", "/", pathB)))
+}
+```
+
+# Diagnose: Anstieg am Kurvenende
+
+Dieses Kapitel quantifiziert für jeden Standort den Wiederanstieg der Standort-Trendkurve am Ende des Altersbereichs. Dafür werden folgende Kennzahlen berechnet:
+
+-   **Rise ratio:** Endwert der Trendkurve geteilt durch ihr Minimum (1 = kein Anstieg).
+-   **Age at minimum / N at minimum:** Alter, bei dem die Trendkurve ihr Minimum hat, und Anzahl der Bäume bei diesem Alter. Hier beginnt der Anstieg.
+-   **First age with N below 3:** erstes Alter, bei dem weniger als 3 Bäume beitragen.
+
+```{r}
+#| label: funktion-endanstieg-diagnose
+diagnose_end_rise <- function(site_data, trend_data, min_n = 3) {
+  if (is.null(trend_data) || nrow(trend_data) == 0) return(NULL)
+
+  n_data <- build_sample_size_data(site_data)
+  names(n_data)[names(n_data) == "Sample"] <- "N_trees"
+  n_at <- function(age) n_data$N_trees[which.min(abs(n_data$Age - age))]
+
+  end_value <- trend_data$Width_mm[which.max(trend_data$Age)]
+  i_min     <- which.min(trend_data$Width_mm)
+  min_value <- trend_data$Width_mm[i_min]
+  age_min   <- trend_data$Age[i_min]
+
+  low     <- n_data$Age[n_data$N_trees < min_n]
+  age_low <- if (length(low) == 0) NA_real_ else min(low)  # first age with n < min_n
+
+  data.frame(
+    Site                 = unique(site_data$Site),
+    End_value_mm         = round(end_value, 2),
+    Min_value_mm         = round(min_value, 2),
+    Rise_ratio           = round(end_value / min_value, 2),
+    Age_at_min           = round(age_min),
+    N_at_min             = n_at(age_min),
+    First_age_N_below_3  = age_low,
+    Min_in_thin_zone     = if (is.na(age_low)) NA else age_min >= age_low
+  )
+}
+```
+
+```{r}
+#| label: tabelle-endanstieg-diagnose
+end_rise_table <- do.call(rbind, lapply(sort(unique(growth_data$Site)), function(site) {
+  site_data  <- growth_data[growth_data$Site == site, ]
+  trend_data <- fit_growth_trend(site_data)
+  diagnose_end_rise(site_data, trend_data)
+}))
+end_rise_table <- end_rise_table[order(-end_rise_table$Rise_ratio), ]
+
+# The logical column Min_in_thin_zone is derivable (Age at minimum >= First
+# age with N < 3) and is left out so that the table fits on the page.
+end_rise_table <- end_rise_table[, setdiff(names(end_rise_table), "Min_in_thin_zone")]
+end_rise_cols <- c("Site", "End value (mm)", "Minimum (mm)", "Rise ratio",
+                   "Age at minimum", "N at minimum", "First age with N below 3")
+
+# Save the table as CSV (same column names as shown in the PDF)
+end_rise_export <- round_numeric(end_rise_table)
+names(end_rise_export) <- end_rise_cols
+write.csv(end_rise_export,
+          file.path(tab_dir, "growth_end_rise_diagnosis.csv"),
+          row.names = FALSE, quote = FALSE)
+
+knitr::kable(
+  end_rise_table,
+  row.names = FALSE,
+  col.names = end_rise_cols,
+  caption   = "Diagnosis of the rise at the end of the trend curve: ratio of end value to minimum of the trend curve, age and sample size at the minimum, and the first age at which fewer than three trees contribute.",
+  format    = "latex",
+  booktabs  = TRUE,
+  longtable = FALSE
+)
+```

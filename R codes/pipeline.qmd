@@ -1,0 +1,858 @@
+---
+title: "Dendrochronologische Auswertung — Aufbau der Masterchronologien"
+subtitle: "Einlesen von CooRecorder-.pos-Dateien, Detrending, Clusteranalyse und Chronologiebildung für alle 13 Standorte"
+author: ""
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+Dieses Dokument beschreibt und führt die komplette Auswertung der Jahrringdaten durch, von den rohen CooRecorder-`.pos`-Dateien bis zu den fertigen Masterchronologien. Es ist so aufgebaut, dass es ohne Codeänderung auf alle 13 Standorte angewendet werden kann: alle standortspezifischen Angaben (Pfad, Clusteranzahl, auszuschließende Jahre, gewähltes Cluster ...) stehen ausschließlich im Abschnitt Konfiguration.
+
+Ablauf pro Standort:
+
+1.  `.pos`-Dateien einlesen und filtern (nur Proben mit zugewiesenem Jahr und nur die Zielarten PIGL/PIMA)
+2.  Ringbreiten (TRW) berechnen und zu einem RWL-Objekt kombinieren
+3.  Künstliche, konstante Markpunkt-Schätzwerte entfernen
+4.  Detrending (Spline) + Korrelationsmatrix + Clusteranalyse → Dendrogramm ansehen und passendes Cluster manuell auswählen
+5.  Masterchronologie aus dem gewählten Cluster bauen, unvollständige Jahre entfernen, Weiserjahre markieren, Standard- vs. Residualchronologie (Prewhitening) vergleichen
+
+Weil Schritt 4 eine visuelle Kontrolle erfordert, ist die Ausführung am Ende in zwei Stufen aufgeteilt. Da bei 13 Standorten die eigentliche Bildausgabe (13 Dendrogramme, 13 Spaghetti-Plots, 13 Masterchronologien, 13 Standard-vs-Residual-Vergleiche) das Dokument sehr lang und unübersichtlich machen würde, wird die Berechnung zwar für alle 13 Standorte durchgeführt, aber jeweils nur für einen Beispiel-Standort auch tatsächlich als Abbildung gezeigt. Der Code für alle Standorte bleibt dabei vollständig sichtbar.
+
+Unabhängig davon, was im Dokument angezeigt wird, werden **alle** Abbildungen (für alle 13 Standorte) und Tabellen automatisch in den Ergebnisordnern gespeichert (siehe Abschnitt Ausgabeordner). Alle Beschriftungen in Abbildungen und Tabellen sind auf Englisch.
+
+# Pakete
+
+```{r}
+#| label: setup
+
+# Loads stringr (for file-path helpers) and dplR (RWL objects, detrending,
+# chronology building, rwi.stats).
+
+library(stringr)
+library(dplR)
+```
+
+# Ausgabeordner und Speicherfunktion
+
+Alle Abbildungen und Tabellen werden zusätzlich in den Ergebnisordnern abgelegt: Abbildungen als PNG (300 dpi) und als PDF, Tabellen als CSV. Die Ordner werden bei Bedarf angelegt. Alle Dateinamen beginnen mit `pipeline_`, damit sie nicht mit Dateien aus anderen Dokumenten kollidieren.
+
+```{r}
+#| label: ausgabeordner
+
+# Output folders for figures and tables, plus a helper that writes a
+# base-R plot to PNG (300 dpi) and PDF.
+
+fig_dir <- "D:/Thesis Results structured/Abbildungen"
+tab_dir <- "D:/Thesis Results structured/Tabellen"
+for (d in c(fig_dir, tab_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+
+# plot_fun: a function without arguments that draws the plot.
+save_figure <- function(name, plot_fun, width = 7, height = 4.5, dpi = 300) {
+  png_file <- file.path(fig_dir, paste0(name, ".png"))
+  pdf_file <- file.path(fig_dir, paste0(name, ".pdf"))
+
+  png(png_file, width = width, height = height, units = "in", res = dpi)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  pdf(pdf_file, width = width, height = height)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  invisible(c(png_file, pdf_file))
+}
+```
+
+# Konfiguration {#konfiguration}
+
+Für jeden der 13 Standorte ist ein Eintrag in dieser Liste angelegt. `chosen_group` wird erst nach Ansicht des jeweiligen Dendrogramms gesetzt. Hinweis: EN25021 und EN25019 bezeichnen denselben Standort, deshalb liegen die Proben von EN25021 im Ordner `25019 proben`.
+
+```{r}
+#| label: konfiguration
+
+# One entry per site: path to the .pos files, the CooRecorder coordinate
+# scale, the number of clusters to use, which year(s) to exclude, the
+# manually chosen cluster (set further below), and optional custom
+# pointer years.
+
+site_configs <- list(
+
+  EN22021 = list(
+    path          = "D:/Masterarbeit/2022 sortiert/EN22021",  # folder with .pos files
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2022,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN25025 = list(
+    path          = "D:/Praktikum AWI/crossdating_isa/25025 proben",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2025,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN25021 = list(
+    # Hinweis: EN25021 und EN25019 sind derselbe Standort; der Datenordner heisst "25019 proben".
+    path          = "D:/Praktikum AWI/crossdating_isa/25019 proben",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2025,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN25027 = list(
+    path          = "D:/Praktikum AWI/crossdating_isa/25027 proben",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2025,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN25040 = list(
+    path          = "D:/Praktikum AWI/crossdating_isa/25040 proben",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2025,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN22033 = list(
+    path          = "D:/Masterarbeit/2022 sortiert/EN22033",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 2,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2022,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN22037 = list(
+    path          = "D:/Masterarbeit/2022 sortiert/EN22037",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2022,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN22055 = list(
+    path          = "D:/Masterarbeit/2022 sortiert/EN22055",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2022,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN22063 = list(
+    path          = "D:/Masterarbeit/2022 sortiert/EN22063",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2022,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN23619 = list(
+    path          = "D:/Masterarbeit/2023 sortiert/EN23619",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2023,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN23614 = list(
+    path          = "D:/Masterarbeit/2023 sortiert/EN23614",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2023,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN24114 = list(
+    path          = "D:/Masterarbeit/2024 sortiert/EN24114",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 1,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2024,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  ),
+
+  EN24124 = list(
+    path          = "D:/Masterarbeit/2024 sortiert/EN24124",
+    precision     = 1,       # CooRecorder coordinate scaling factor -> mm
+    k_clusters    = 2,       # number of clusters for the hierarchical cluster analysis
+    detrend_nyrs  = 30,      # fixed window width (years) for spline detrending
+    exclude_years = 2024,    # incomplete/excluded year(s)
+    chosen_group  = NA,      # set after inspecting the dendrogram (e.g. 2)
+    marker_years  = NULL     # optional: custom pointer years, otherwise auto-detected
+  )
+)
+```
+
+# Hilfsfunktionen: Dateifilterung
+
+Nur `.pos`-Dateien behalten, die ein zugewiesenes Kalenderjahr (Tag `DATED`) besitzen. Bäume ohne Markpunktangabe (`DistanceToPith`) werden beibehalten.
+
+```{r}
+#| label: funktionen-dateifilterung
+
+# Checks whether a .pos file has an assigned calendar year (tag "DATED"),
+# and filters a list of file paths down to those that do.
+
+has_year <- function(filename) {
+  lines <- paste(readLines(filename), collapse = "-")
+  if (grepl("DATED", lines)) filename else NA_character_
+}
+
+filter_valid_pos_files <- function(file_paths) {
+  with_year <- vapply(file_paths, has_year, character(1))
+  unname(with_year[!is.na(with_year)])
+}
+```
+
+# Hilfsfunktionen: Artenfilter
+
+Aus dem Dateinamen wird der Artencode (z. B. `PIGL`) gelesen. Behalten werden Dateien der Zielarten sowie Dateien ohne erkennbaren Artencode (diese werden mit einer Warnung zur manuellen Prüfung gemeldet). Nur explizit als Nicht-Zielart erkannte Dateien werden entfernt.
+
+```{r}
+#| label: funktionen-artenfilter
+
+# Known species codes in the file names and the target species of the
+# thesis. Adjust if further species should be included.
+species_codes  <- c("PIGL", "PIMA", "PICO", "POTR", "BENE")
+target_species <- c("PIGL", "PIMA")
+
+# Extracts the species code from a file name (first match among the
+# known codes, case-insensitive).
+extract_species <- function(filename) {
+  found <- species_codes[str_detect(toupper(filename), species_codes)]
+  if (length(found) == 0) return(NA_character_)
+  found[1]
+}
+
+# Keeps files whose species is in `target`, plus files without a
+# recognisable species code (conservative: not dropped automatically,
+# only reported for manual checking).
+filter_target_species <- function(file_paths, target = target_species) {
+  species <- vapply(file_paths, extract_species, character(1))
+  dropped <- file_paths[!is.na(species) & !species %in% target]
+  unknown <- file_paths[is.na(species)]
+
+  if (length(dropped) > 0) {
+    message("Removed (non-target species): ", length(dropped), " file(s):\n  ",
+            paste(basename(dropped), collapse = "\n  "))
+  }
+  if (length(unknown) > 0) {
+    warning("Species not recognisable from file name, file is KEPT - ",
+            "please check manually (", length(unknown), " file(s)):\n  ",
+            paste(basename(unknown), collapse = "\n  "))
+  }
+
+  file_paths[is.na(species) | species %in% target]
+}
+```
+
+# Hilfsfunktion: Einlesen einer einzelnen `.pos`-Datei
+
+Folgender Code liest eine CooRecorder-`.pos`-Datei ein und berechnet daraus Jahrringbreiten (TRW) inkl. Behandlung von Sprüngen ("shifts"), Lücken ("gaps") und der geschätzten Ringe bis zum Mark (Pith).
+
+```{r}
+#| label: funktion-read-pos
+
+# Reads one CooRecorder .pos file and computes tree-ring widths (TRW),
+# handling coordinate shifts, gaps, and the estimated rings to the pith.
+
+read_pos <- function(filename, precision = 1, lastyeargiven = NULL) {
+
+  message("Reading CooRecorder .pos file: ", filename)
+  alllinesin <- readLines(filename)
+
+  # --- find header lines ---
+  lastheaderline <- max(grep("#C", alllinesin))
+
+  # --- pith information (distance + number of years to the pith) ---
+  centreinformation <- unlist(strsplit(
+    alllinesin[grep("DistanceToPith", alllinesin)], split = "="
+  ))
+  if (!is.null(centreinformation)) {
+    centreinformation <- unlist(strsplit(centreinformation, split = ";"))
+  }
+
+  distancepith <- 0
+  numyearspith <- 0
+  if (!is.null(centreinformation) && length(centreinformation) > 0) {
+    distancepith <- as.numeric(gsub(",", ".",
+                     centreinformation[grep("DistanceToPith", centreinformation) + 1]))
+    numyearspith <- as.numeric(gsub(",", ".",
+                     centreinformation[grep("YearsToPith", centreinformation) + 1]))
+  }
+
+  # --- determine the end date (last ring) ---
+  if (length(grep("DATED", alllinesin)) == 0) {
+    warning("Last ring not dated. In CooRecorder, select the last ring, ",
+            "press 'Y' and set the year: ", filename)
+  }
+  lastyear <- if (!is.null(lastyeargiven)) {
+    lastyeargiven
+  } else {
+    as.numeric(gsub("#C DATED", "", alllinesin[grep("DATED", alllinesin)]))
+  }
+
+  # --- extract ring-border coordinates ---
+  ringbordercoords <- alllinesin[-c(1:lastheaderline)]
+
+  # ... mark gaps and strip markers
+  wheregaps <- grep("#%gap", ringbordercoords)
+  ringbordercoords <- gsub("#%gap", "", gsub("D", "", ringbordercoords))
+
+  # ... drop trailing comments after "#"
+  ringbordercoords <- vapply(ringbordercoords, function(x) {
+    unlist(strsplit(x, split = "#"))[1]
+  }, character(1))
+
+  # ... rows with 3 instead of 2 coordinates mark a "shift"
+  whichshiftedrings <- which(
+    vapply(ringbordercoords, function(x) length(unlist(strsplit(x, split = ","))), integer(1)) == 3
+  )
+
+  ringbordercoordssplit <- strsplit(ringbordercoords, split = "  ")
+
+  # --- compute ring widths from coordinate distances (bark to pith) ---
+  distanceout <- NULL
+  for (i in seq_len(length(ringbordercoords) - 1)) {
+
+    if (i %in% whichshiftedrings) {
+      # for a shift: use the second coordinate as the start point
+      xstart <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i]][2], split = ","))[1])
+      ystart <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i]][2], split = ","))[2])
+    } else {
+      xstart <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i]][1], split = ","))[1])
+      ystart <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i]][1], split = ","))[2])
+    }
+    xend <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i + 1]][1], split = ","))[1])
+    yend <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i + 1]][1], split = ","))[2])
+
+    distanceout <- c(distanceout, sqrt((xend - xstart)^2 + (yend - ystart)^2) / precision)
+  }
+
+  # --- close gaps: add up the rings before/after a gap ---
+  if (length(wheregaps) > 0) {
+    gapstart <- wheregaps[c(TRUE, FALSE)]
+    for (g in gapstart) {
+      distanceout[g - 1] <- distanceout[g - 1] + distanceout[g + 1]
+    }
+    distanceout <- distanceout[-wheregaps]
+  }
+
+  # --- add the estimated rings to the pith (evenly distributed) ---
+  if (distancepith > 0) {
+    distanceout <- c(distanceout, rep(distancepith / numyearspith, numyearspith) / precision)
+  }
+
+  # --- assign years and build the result data frame ---
+  yearscovered <- lastyear:(lastyear - length(distanceout) + 1)
+  trwdf <- data.frame(Year = yearscovered, TRW = distanceout)
+  names(trwdf)[2] <- filename
+
+  trwdf
+}
+```
+
+# Hilfsfunktionen: RWL-Aufbereitung
+
+Zur Aufbereitung der Jahrringbreitendaten werden künstlich konstante Jahrringbreiten am Markende entfernt und die Bohrkernbezeichnungen anhand des Dateinamens einheitlich vergeben.
+
+```{r}
+#| label: funktionen-rwl-aufbereitung
+
+# Removes artificially constant ring widths at the pith end, which result
+# from evenly distributing the estimated "years to the pith".
+
+remove_constant_pith <- function(rwl) {
+  as.data.frame(apply(rwl, 2, function(x) {
+    first <- which(!is.na(x))[1]
+    if (is.na(first)) return(x)
+    for (i in first:(length(x) - 1)) {
+      if (is.na(x[i]) || is.na(x[i + 1])) next
+      if (x[i] == x[i + 1]) x[i] <- NA else break
+    }
+    x
+  }))
+}
+
+# Assigns a consistent short name (e.g. "12A PIGL") from the file name,
+# based on the TC code and tree species in the original file name.
+
+rename_core <- function(filename) {
+  sub(".*TC([0-9]{2}[A-Z])\\s+(PIGL|PIMA).*", "\\1 \\2", filename)
+}
+```
+
+# Pipeline-Funktionen (pro Standort)
+
+## Schritt A — Einlesen aller `.pos`-Dateien eines Standorts
+
+Für jeden Standort werden die gültigen Jahrringbreitendateien eingelesen, chronologisch geordnet und zu einer gemeinsamen Jahrringbreitenchronologie zusammengeführt; anschließend werden die Daten bereinigt und die Proben einheitlich bezeichnet.
+
+```{r}
+#| label: funktion-load-site
+
+# Reads every valid .pos file for one site, restricted to the target
+# tree species, and combines the tree-ring widths into a single RWL
+# object with cleaned pith values and short sample names.
+
+load_site_rwl <- function(config, target = target_species) {
+  all_files   <- list.files(config$path, recursive = TRUE, pattern = "\\.pos$", full.names = TRUE)
+  valid_files <- filter_valid_pos_files(all_files)
+  valid_files <- filter_target_species(valid_files, target)   # species filter
+  trw_list <- lapply(valid_files, read_pos, precision = config$precision)
+  rwl_list <- lapply(trw_list, function(df) {
+    ordered <- data.frame(df[order(df$Year), -1, drop = FALSE])
+    names(ordered)  <- names(df)[2]
+    rownames(ordered) <- rev(df$Year)
+    as.rwl(ordered)
+  })
+  rwl <- combine.rwl(rwl_list)
+  rwl <- remove_constant_pith(rwl)
+  names(rwl) <- unname(vapply(valid_files, rename_core, character(1)))
+  rwl
+}
+```
+
+## Schritt B — Detrending, Korrelation, Clusteranalyse
+
+Die Jahrringserien werden mittels Spline detrendet, anschließend wird anhand der paarweisen Korrelationen eine Distanzmatrix berechnet und eine hierarchische Clusteranalyse durchgeführt, um die Jahrringserien in Gruppen ähnlicher Wachstumsverläufe einzuteilen.
+
+```{r}
+#| label: funktion-analyze-clusters
+
+# Detrends every series (spline), computes the pairwise correlation
+# matrix, and runs hierarchical clustering on the resulting distances.
+
+analyze_site_clusters <- function(rwl, config) {
+
+  detrended <- detrend(rwl, method = "Spline", nyrs = config$detrend_nyrs, verbose = FALSE)
+  cor_mat   <- cor(detrended, use = "pairwise.complete.obs")
+  dist_mat  <- as.dist(1 - cor_mat)
+  hc        <- hclust(dist_mat)
+  groups    <- cutree(hc, k = config$k_clusters)
+
+  list(detrended = detrended, cor_mat = cor_mat, hc = hc, groups = groups)
+}
+```
+
+## Weiserjahr-Erkennung
+
+Automatische Erkennung: die `n` stärksten lokalen Maxima/Minima der Standardchronologie.
+
+```{r}
+#| label: funktion-pointer-years
+
+# Finds the n strongest local maxima/minima of the standard chronology
+# and returns their years as candidate pointer years.
+
+find_pointer_years <- function(std_series, years, n = 5) {
+  local_max <- which(diff(sign(diff(std_series))) == -2) + 1
+  local_min <- which(diff(sign(diff(std_series))) == 2) + 1
+
+  top_max <- local_max[order(std_series[local_max], decreasing = TRUE)][seq_len(min(n, length(local_max)))]
+  top_min <- local_min[order(std_series[local_min], decreasing = FALSE)][seq_len(min(n, length(local_min)))]
+
+  list(years = c(years[top_max], years[top_min]))
+}
+```
+
+## Schritt C — Aufbau der finalen Masterchronologie
+
+Für die finale Chronologie werden die Jahrringserien des ausgewählten Clusters verwendet, unvollständige Jahre ausgeschlossen und anschließend eine standardisierte Chronologie mit Vorweißung zur Korrektur der Autokorrelation erstellt.
+
+```{r}
+#| label: funktion-build-final
+
+# Selects the chosen cluster's series, drops the excluded (incomplete)
+# year(s), and builds the final chronology, including the prewhitened
+# residual series.
+
+build_final_chronology <- function(analysis, config) {
+
+  stopifnot(!is.na(config$chosen_group))  # cluster must already be set
+
+  selected <- analysis$detrended[, names(analysis$groups)[analysis$groups == config$chosen_group], drop = FALSE]
+
+  if (!is.null(config$exclude_years)) {
+    yrs <- as.numeric(rownames(selected))
+    selected <- selected[!yrs %in% config$exclude_years, , drop = FALSE]
+  }
+
+  chron_obj <- chron(selected, prewhiten = TRUE)  # returns $std and $res (autocorrelation-corrected)
+
+  # Pointer years: custom ones from the config if given, otherwise auto-detected
+  pointer_years <- if (!is.null(config$marker_years)) {
+    config$marker_years
+  } else {
+    find_pointer_years(chron_obj$std, as.numeric(rownames(selected)))$years
+  }
+
+  list(series = selected, chron = chron_obj, pointer_years = pointer_years)
+}
+```
+
+# Plot-Funktionen
+
+Zur visuellen Auswertung werden die ausgewählten Jahrringserien, die Standardchronologie mit gekennzeichneten Pointer-Jahren sowie die Standard- und Residualchronologie grafisch dargestellt und miteinander verglichen.
+
+```{r}
+#| label: funktionen-plots
+
+# Four plotting helpers reused across sites: the cluster dendrogram, a
+# spaghetti plot of the selected (detrended) series, the masterchronology with marked pointer years, and a
+# comparison of the standard vs. the prewhitened residual chronology.
+
+plot_dendrogram <- function(hc, title = "") {
+  plot(hc, xlab = "Sample", ylab = "Distance (1 - r)", main = title, sub = "")
+}
+
+plot_spaghetti <- function(series, title = "Spaghetti plot") {
+  years <- as.numeric(rownames(series))
+  matplot(years, as.matrix(series), type = "l", lty = 1,
+          col = rep(c("blue", "red", "green", "darkorange", "purple"), length.out = ncol(series)),
+          xlab = "Year", ylab = "Ring width index (detrended)", main = title)
+}
+
+plot_master_with_pointer_years <- function(final, title = "Master chronology") {
+  years <- as.numeric(rownames(final$series))
+  std   <- final$chron$std
+
+  matplot(years, as.matrix(final$series), type = "l", lty = 1, col = "grey70",
+          xlab = "Year", ylab = "Ring width index", main = title,
+          ylim = range(c(std, final$series), na.rm = TRUE))
+  lines(years, std, col = "darkblue", lwd = 3)
+  grid(nx = 20, ny = 10, col = "gray85", lty = "dotted")
+
+  idx <- match(final$pointer_years, years)
+  idx <- idx[!is.na(idx)]
+  points(years[idx], std[idx], col = "red", pch = 19, cex = 1.3)
+  text(years[idx], std[idx], labels = years[idx], pos = 3, col = "red", cex = 0.7)
+}
+
+plot_standard_vs_residual <- function(final, title = "Standard vs. residual chronology") {
+  years <- as.numeric(rownames(final$series))
+
+  matplot(years, as.matrix(final$series), type = "l", lty = 1, col = "grey",
+          xlab = "Year", ylab = "Ring width index", main = title,
+          ylim = range(c(final$chron$res, final$chron$std, final$series), na.rm = TRUE))
+  lines(years, final$chron$res, col = "darkblue", lwd = 3)
+  lines(years, final$chron$std, col = "red", lwd = 3)
+  legend("topleft", legend = c("Standard chronology", "Residual chronology"),
+         col = c("red", "darkblue"), lwd = 2, bty = "n")
+}
+```
+
+# Ausführung {#ausfuehrung}
+
+```{r}
+#| label: beispiel-standort
+
+# The site whose figures are actually rendered as an example throughout
+# this section; all 13 sites are computed identically, only the plotting
+# is restricted to this one site to keep the document readable.
+
+example_site <- names(site_configs)[1]
+```
+
+## Stufe 1 — Einlesen und Clusterberechnung für alle Standorte
+
+Mit 13 Standorten würden hier 13 Dendrogramme entstehen, was das Dokument sehr lang und unübersichtlich machen würde. Deshalb wird die Cluster-Berechnung, wie bereits erwähnt, zwar für alle 13 Standorte durchgeführt und die Cluster-Zuordnung für jeden Standort als Text ausgegeben, das Dendrogramm selbst wird aber nur einmal, für den Beispiel-Standort `example_site`, tatsächlich als Abbildung gezeigt (siehe unten).
+
+```{r}
+#| label: stufe1-einlesen-clustern
+
+# Reads and analyses every site, stores the result, and prints the
+# cluster membership as text for every site (no plotting here).
+
+results <- list()
+
+for (site in names(site_configs)) {
+  cfg <- site_configs[[site]]
+  message("=== Processing site: ", site, " ===")
+
+  rwl      <- load_site_rwl(cfg)
+  analysis <- analyze_site_clusters(rwl, cfg)
+
+  results[[site]] <- list(config = cfg, rwl = rwl, analysis = analysis)
+
+  print(split(names(analysis$groups), analysis$groups))
+}
+```
+
+```{r}
+#| label: fig-dendrogram-example
+#| fig-cap: !expr 'paste0("Cluster dendrogram (example site: ", example_site, "). All 13 sites were computed identically; only this one is shown as an illustration.")'
+
+# Plots the dendrogram of the example site only.
+
+plot_dendrogram(results[[example_site]]$analysis$hc)
+```
+
+Die Dendrogramme aller Standorte werden (ohne Anzeige im Dokument) als Dateien gespeichert, damit sie für die manuelle Clusterwahl und für den Anhang zur Verfügung stehen.
+
+```{r}
+#| label: dendrogramme-speichern
+
+# Saves the dendrogram of every site (PNG + PDF); nothing is shown here.
+
+for (site in names(results)) {
+  save_figure(paste0("pipeline_dendrogram_", site),
+              function() plot_dendrogram(results[[site]]$analysis$hc, title = site))
+}
+```
+
+## Manueller Schritt
+
+Für jeden der 13 Standorte wird das jeweilige Dendrogramm (oben nur für `example_site` abgebildet) visuell begutachtet und in `results[[<Standort>]]$config$chosen_group` die Nummer des gewünschten Clusters eingetragen. Nur diese Zuweisung wird in Stufe 2 tatsächlich verwendet.
+
+```{r}
+#| label: manuelle-clusterwahl
+
+# Assigns the manually chosen cluster (based on the dendrogram inspection
+# described above) to each site.
+
+results$EN22021$config$chosen_group <- 1
+results$EN22033$config$chosen_group <- 1
+results$EN22037$config$chosen_group <- 1
+results$EN22055$config$chosen_group <- 1
+results$EN22063$config$chosen_group <- 1
+results$EN23619$config$chosen_group <- 1
+results$EN23614$config$chosen_group <- 1
+results$EN24114$config$chosen_group <- 1
+results$EN24124$config$chosen_group <- 1
+results$EN25021$config$chosen_group <- 1
+results$EN25025$config$chosen_group <- 1
+results$EN25027$config$chosen_group <- 1
+results$EN25040$config$chosen_group <- 1
+```
+
+## Stufe 2 — Finale Masterchronologien für alle Standorte
+
+Analog zu Stufe 1 würden hier bei 13 Standorten 39 Abbildungen entstehen (Spaghetti-Plot, Masterchronologie mit Weiserjahren, Standard- vs. Residualchronologie je Standort). Auch hier wird die Berechnung für alle 13 Standorte durchgeführt und in `results[[<Standort>]]$final` gespeichert, geplottet wird aber wieder nur der Beispiel-Standort `example_site`.
+
+```{r}
+#| label: stufe2-masterchronologien
+
+# Builds the final masterchronology for every site (selected cluster,
+# excluded years, prewhitened) and stores it in results[[site]]$final.
+# No plotting happens in this loop.
+
+for (site in names(results)) {
+  cfg <- results[[site]]$config
+  if (is.na(cfg$chosen_group)) {
+    message("Site ", site, " skipped: chosen_group not set yet.")
+    next
+  }
+
+  final <- build_final_chronology(results[[site]]$analysis, cfg)
+  results[[site]]$final <- final
+}
+```
+
+```{r}
+#| label: fig-spaghetti-example
+#| fig-cap: !expr 'paste0("Spaghetti plot of the selected cluster series (example site: ", example_site, ").")'
+
+plot_spaghetti(results[[example_site]]$final$series,
+               title = paste("Spaghetti plot -", example_site))
+```
+
+```{r}
+#| label: fig-master-pointeryears-example
+#| fig-cap: !expr 'paste0("Master chronology with marked pointer years (example site: ", example_site, ").")'
+
+plot_master_with_pointer_years(results[[example_site]]$final,
+                                title = paste("Master chronology -", example_site))
+```
+
+```{r}
+#| label: fig-standard-residual-example
+#| fig-cap: !expr 'paste0("Standard vs. residual chronology (example site: ", example_site, ").")'
+
+plot_standard_vs_residual(results[[example_site]]$final,
+                           title = paste("Standard vs. residual chronology -", example_site))
+```
+
+Auch hier werden die Abbildungen für alle Standorte mit gesetztem `chosen_group` gespeichert, nicht nur für den Beispiel-Standort.
+
+```{r}
+#| label: stufe2-abbildungen-speichern
+
+# Saves the three final figures for every completed site (PNG + PDF).
+
+for (site in names(results)) {
+  final <- results[[site]]$final
+  if (is.null(final)) next  # chosen_group not set yet
+
+  save_figure(paste0("pipeline_spaghetti_", site),
+              function() plot_spaghetti(final$series, title = paste("Spaghetti plot -", site)))
+  save_figure(paste0("pipeline_masterchronology_pointer_years_", site),
+              function() plot_master_with_pointer_years(final, title = paste("Master chronology -", site)))
+  save_figure(paste0("pipeline_standard_vs_residual_", site),
+              function() plot_standard_vs_residual(final, title = paste("Standard vs. residual chronology -", site)))
+}
+```
+
+# Zusammenfassungstabelle: RWI-Statistiken und Autokorrelation
+
+Übersichtstabelle mit den Interserien-Statistiken (`rwi.stats()`, berechnet auf den finalen, jahresbereinigten Cluster-Serien) sowie dem Autokorrelationskoeffizienten (Lag 1) der Standardchronologie für alle Standorte, die bereits ein gesetztes `chosen_group` haben.
+
+```{r}
+#| label: zusammenfassung-rwi-autokorrelation
+
+# Computes rwi.stats() and the lag-1 autocorrelation coefficient of the
+# standard chronology for every site with a completed masterchronology.
+# Only the most relevant columns are kept (rather than every raw
+# rwi.stats() column), so the table fits within the page margins.
+
+rwi_autocorr_table <- do.call(rbind, lapply(names(results), function(site) {
+
+  final <- results[[site]]$final
+  if (is.null(final)) return(NULL)  # site not yet assigned a chosen_group
+
+  stats <- rwi.stats(final$series)
+  ac1   <- acf(final$chron$std, plot = FALSE, na.action = na.pass)$acf[2]
+
+  data.frame(
+    "Site"      = site,
+    "N trees"   = stats$n.trees,
+    "Mean rbar" = round(stats$rbar.tot, 3),
+    "EPS"       = round(stats$eps, 3),
+    "AR(1)"     = round(ac1, 3),
+    row.names   = NULL,
+    check.names = FALSE
+  )
+}))
+
+knitr::kable(
+  rwi_autocorr_table,
+  row.names = FALSE,
+  caption = "RWI statistics and first-order autocorrelation coefficient (lag 1) by site.",
+  format  = "latex",
+  booktabs = TRUE,
+  longtable = FALSE
+)
+
+# Save the table as CSV
+write.csv(rwi_autocorr_table,
+          file.path(tab_dir, "pipeline_rwi_statistics_autocorrelation.csv"),
+          row.names = FALSE)
+```
+
+Zusätzlich wird die Clusterzuordnung aller Proben je Standort als Tabelle gespeichert (nur Datei, keine Anzeige im Dokument).
+
+```{r}
+#| label: clusterzuordnung-tabelle
+
+# Cluster membership of every sample at every site, and whether the
+# sample was used in the final chronology (chosen cluster).
+
+cluster_membership_table <- do.call(rbind, lapply(names(results), function(site) {
+  groups <- results[[site]]$analysis$groups
+  chosen <- results[[site]]$config$chosen_group
+
+  data.frame(
+    "Site"                       = site,
+    "Sample"                     = names(groups),
+    "Cluster"                    = as.integer(groups),
+    "Chosen cluster"             = chosen,
+    "Used in final chronology"   = if (is.na(chosen)) NA else as.integer(groups) == chosen,
+    row.names   = NULL,
+    check.names = FALSE
+  )
+}))
+
+write.csv(cluster_membership_table,
+          file.path(tab_dir, "pipeline_cluster_membership.csv"),
+          row.names = FALSE)
+```
+
+# Ergebnis
+
+`results` enthält für jeden Standort die RWL-Daten, die Clusteranalyse und, sobald `chosen_group` gesetzt ist, die fertige Masterchronologie unter `results[[<Standort>]]$final$chron`.
+
+# Ergebnisse speichern
+
+Damit nachgelagerte Auswertungen (z. B. standortübergreifende Clusteranalyse, Qualitätskennzahlen, Extremjahr-Analyse) nicht bei jedem Öffnen alle 13 Standorte neu einlesen müssen, wird `results` hier als `.rds`-Datei gespeichert. Andere Dokumente können diese Datei anschließend direkt laden.
+
+```{r}
+#| label: ergebnisse-speichern
+
+# Saves 'results' so downstream documents can load it directly instead of
+# reprocessing all 13 sites.
+
+output_dir <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte"
+if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+
+saveRDS(results, file.path(output_dir, "results_masterchronologien.rds"))
+```
+
+Speichern der Hilfsfunktionen und der Artenfilter-Konfiguration (`filter_valid_pos_files`, `rename_core`, `has_year`, `species_codes`, `target_species`, `extract_species`, `filter_target_species`) als Vorbereitung für das Dokument "herausfiltern der Proben ohne Kern".
+
+```{r}
+#| label: standort-setup-exportieren
+
+setup_export_path <- "D:/Thesis Results structured/statistische Verfahren/standort_setup.RData"
+
+# Save the helper functions (and the species-filter config) needed by
+# other documents, so they don't have to re-run (or wait for) the full
+# pipeline - and so extract_species()/filter_target_species() only need
+# to be maintained in one place going forward.
+save(
+  filter_valid_pos_files,
+  rename_core,
+  has_year,
+  species_codes,
+  target_species,
+  extract_species,
+  filter_target_species,
+  file = setup_export_path
+)
+
+cat("Hilfsfunktionen gespeichert unter:\n")
+cat(setup_export_path, "\n")
+```

@@ -1,0 +1,523 @@
+---
+title: "Artspezifische Chronologien: *Picea glauca* vs. *Picea mariana*"
+author: ""
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+# Ziel
+
+Dieses Dokument erzeugt aus den detrendeten Einzelserien der Pipeline (`results_masterchronologien.rds`) artspezifische Standardchronologien (nicht prewhitened). Es berechnet erstens zwei Chronologien über alle Standorte (*P. glauca* und *P. mariana*), zweitens Chronologien pro Standort und Art, drittens eine Übersichtsabbildung mit allen Standorten und viertens den Artvergleich in der Analyseperiode 1978–2021. Die Artzuordnung stammt aus dem Sample-Namen (`PIGL`, `PIMA`). Für Standorte ohne Artkürzel im Namen (EN25021, EN25025, EN25027) wird *P. glauca* angenommen. Eine Kontrollversion nur mit beschrifteten Samples prüft, wie stark diese Annahme das Ergebnis beeinflusst.
+
+# 1. Pakete, Pfade und Parameter
+
+Dieser Chunk lädt die Pakete und legt Pfade und Parameter fest. Die Mindestanzahl an Samples pro Jahr (`min_n`) bestimmt, ab wann ein Jahr in den Chronologien als ausreichend belegt gilt. Die Ergebnisdatei der Pipeline wird eingelesen. Existiert sie noch nicht und liegt `results` in der laufenden R-Sitzung, wird sie einmalig gespeichert.
+
+```{r setup}
+library(dplyr)
+library(stringr)
+library(dplR)
+library(ggplot2)
+
+# PDF output: plain LaTeX tabulars instead of pandoc longtables
+# (avoids "Infinite glue shrinkage found in box being split")
+if (knitr::is_latex_output()) options(knitr.table.format = "latex")
+
+# Paths
+base_dir     <- "D:/Thesis Results structured"
+results_path <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/results_masterchronologien.rds"
+# Die Pipeline schreibt nach Tabellen/, eine abgelegte Kopie liegt in Tabellen/1. pipeline/:
+# es wird die neuere der vorhandenen Dateien verwendet.
+membership_files <- file.path(base_dir, "Tabellen", c(".", "1. pipeline"),
+                              "pipeline_cluster_membership.csv")
+membership_files <- membership_files[file.exists(membership_files)]
+stopifnot("pipeline_cluster_membership.csv not found" = length(membership_files) > 0)
+membership <- membership_files[which.max(file.mtime(membership_files))]
+cat("Cluster membership file:", membership, "\n")
+fig_dir      <- file.path(base_dir, "Abbildungen", "latex abb")
+
+# Minimum number of samples per year to show a chronology value
+min_n <- 5
+
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Load pipeline results (one list element per site, with $final$series and $final$chron)
+if (!file.exists(results_path)) {
+  # One-off: save from the interactive session if 'results' is still in memory
+  stopifnot("results_masterchronologien.rds not found and no 'results' object in memory" =
+              exists("results"))
+  saveRDS(results, results_path)
+}
+results <- readRDS(results_path)
+
+# Colours used in all figures
+cols <- c("Picea glauca" = "#1b7837", "Picea mariana" = "#762a83")
+```
+
+# 2. Artzuordnung der Samples
+
+Die Datei `pipeline_cluster_membership.csv` listet alle Samples mit Standort und der Information, ob sie in die finale Chronologie eingegangen sind. Dieser Chunk behält nur Samples aus dem gewählten Cluster und ordnet jedem Sample eine Art zu. Zuerst zählt das Kürzel im Namen (`PIGL` oder `PIMA`). Samples ohne Kürzel an den Standorten EN25021, EN25025 und EN25027 werden als *P. glauca* behandelt. Die Spalte `species_source` hält fest, ob die Art aus dem Namen (`label`) oder aus der Annahme (`inferred`) stammt.
+
+```{r species}
+memb <- read.csv(membership, check.names = FALSE)
+
+species_tbl <- memb %>%
+  mutate(
+    # Sample name without path and file extension (matches the RWI column names)
+    series = tools::file_path_sans_ext(basename(Sample)),
+    species = case_when(
+      str_detect(Sample, regex("PIGL", ignore_case = TRUE)) ~ "Picea glauca",
+      str_detect(Sample, regex("PIMA", ignore_case = TRUE)) ~ "Picea mariana",
+      # No label in the name: assumed white spruce
+      Site %in% c("EN25021", "EN25025", "EN25027")          ~ "Picea glauca",
+      TRUE ~ NA_character_
+    ),
+    species_source = if_else(
+      str_detect(Sample, regex("PIGL|PIMA", ignore_case = TRUE)),
+      "label", "inferred"),
+    # Unique key: the same sample name can occur at several sites
+    key = paste(Site, series, sep = "|")
+  ) %>%
+  filter(`Used in final chronology`)
+
+# Every sample must have a species
+stopifnot(!anyNA(species_tbl$species))
+```
+
+Die Tabelle zeigt, wie viele Samples pro Art und Herkunft der Zuordnung vorliegen.
+
+```{r species-table}
+species_tbl %>%
+  count(species, species_source, name = "n_samples") %>%
+  knitr::kable(caption = "Anzahl Samples pro Art und Herkunft der Zuordnung")
+```
+
+# 3. Detrendete Einzelserien aller Standorte zusammenführen
+
+Jeder Standort hat in `results[[site]]$final$series` eine Tabelle mit den detrendeten Einzelserien (Jahre in den Zeilen, Samples in den Spalten). Dieser Chunk hängt alle Standorte zu einer Tabelle `rwi_all` zusammen. Bei mehreren Standorten stehen in den Spaltennamen volle Dateipfade mit `.pos`. Sie werden auf den reinen Dateinamen gekürzt, damit sie zu den Namen aus der CSV passen. Als Spaltenname dient `Standort|Sample`, weil derselbe Sample-Name an mehreren Standorten vorkommt.
+
+```{r collect-series}
+get_series <- function(site) {
+  x <- as.data.frame(results[[site]]$final$series, check.names = FALSE)
+  # Strip path and extension, prefix with the site code
+  colnames(x) <- paste(site,
+                       tools::file_path_sans_ext(basename(colnames(x))),
+                       sep = "|")
+  x
+}
+all_list <- lapply(unique(species_tbl$Site), get_series)
+
+# Common year axis; missing years become NA
+years   <- sort(unique(unlist(lapply(all_list, rownames))))
+rwi_all <- do.call(cbind, lapply(all_list, function(x) x[match(years, rownames(x)), , drop = FALSE]))
+rownames(rwi_all) <- years
+```
+
+# 4. Kontrolle der Zuordnung
+
+Bevor die Chronologien gebaut werden, prüft dieser Chunk, ob jede Zeile der Artentabelle genau eine Spalte in `rwi_all` hat. Spalten in `rwi_all`, die nicht in der CSV stehen, sind die Nicht-Fichten (*Pinus contorta*, *Populus tremuloides* und *Betula neoalaskana* in EN22063 und EN23614). Sie werden nicht verwendet.
+
+```{r checks}
+stopifnot(
+  "Duplicate column names in rwi_all" = anyDuplicated(colnames(rwi_all)) == 0,
+  "Samples from the CSV missing in rwi_all" =
+    length(setdiff(species_tbl$key, colnames(rwi_all))) == 0
+)
+
+# Columns not in the CSV (non-spruce series): not used below
+extra <- setdiff(colnames(rwi_all), species_tbl$key)
+length(extra)
+```
+
+# 5. Chronologien pro Art über alle Standorte
+
+Die Funktion `build_chron()` wählt alle Serien einer Art aus und berechnet daraus mit `dplR::chron()` die Standardchronologie (robuster Mittelwert, `prewhiten = FALSE`). Das Ergebnis enthält Jahr, mittleren Ringbreitenindex (RWI), Anzahl der Samples pro Jahr und die Art. Mit `labelled_only = TRUE` werden nur Samples verwendet, deren Art im Namen steht. Die Chronologie steht in der ersten Spalte des `chron()`-Ergebnisses, unabhängig vom Spaltennamen.
+
+```{r build-chron}
+build_chron <- function(sp, labelled_only = FALSE) {
+  sel <- species_tbl$species == sp
+  if (labelled_only) sel <- sel & species_tbl$species_source == "label"
+  ids <- species_tbl$key[sel]
+
+  x  <- rwi_all[, colnames(rwi_all) %in% ids, drop = FALSE]
+  ch <- chron(x, prewhiten = FALSE)
+
+  data.frame(year    = as.numeric(rownames(ch)),
+             rwi     = ch[[1]],            # first column = standard chronology
+             n       = ch$samp.depth,
+             species = sp)
+}
+
+df <- rbind(build_chron("Picea glauca"), build_chron("Picea mariana"))
+
+# Keep only years supported by at least min_n samples
+df <- df[df$n >= min_n, ]
+```
+
+Die Tabelle zeigt Zeitraum und Stichprobenumfang pro Art.
+
+```{r chron-summary}
+df %>%
+  group_by(species) %>%
+  summarise(first_year = min(year), last_year = max(year),
+            n_min = min(n), n_max = max(n), .groups = "drop") %>%
+  knitr::kable(caption = paste0("Zeitraum und Stichprobenumfang der Chronologien (n >= ", min_n, ")"))
+```
+
+# 6. Abbildung: Chronologien über alle Standorte
+
+Die Abbildung stellt beide Chronologien gemeinsam dar. Die gestrichelte Linie bei 1 markiert das mittlere Wachstum.
+
+```{r plot-chron, fig.width=8, fig.height=4}
+p_chron <- ggplot(df, aes(year, rwi, colour = species)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60") +
+  geom_line(linewidth = 0.6) +
+  scale_colour_manual(values = cols) +
+  labs(x = "Year", y = "Ring-width index (RWI)", colour = NULL) +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "top", legend.text = element_text(face = "italic"))
+p_chron
+
+ggsave(file.path(fig_dir, "chron_glauca_vs_mariana.png"),
+       p_chron, width = 16, height = 8, units = "cm", dpi = 300)
+```
+
+Die zweite Abbildung zeigt die Anzahl der Samples pro Jahr und Art. Sie macht sichtbar, in welchen Zeitabschnitten eine Chronologie auf wenigen Serien beruht.
+
+```{r plot-depth, fig.width=8, fig.height=3.5}
+p_depth <- ggplot(df, aes(year, n, fill = species)) +
+  geom_area(alpha = 0.7, position = "identity") +
+  scale_fill_manual(values = cols) +
+  labs(x = "Year", y = "Number of samples", fill = NULL) +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "top", legend.text = element_text(face = "italic"))
+p_depth
+
+ggsave(file.path(fig_dir, "chron_glauca_vs_mariana_sample_depth.png"),
+       p_depth, width = 16, height = 7, units = "cm", dpi = 300)
+```
+
+# 7. Kontrolle: Einfluss der angenommenen Artzuordnung
+
+Die Samples aus EN25021, EN25025 und EN25027 tragen kein Artkürzel und machen einen großen Teil der *glauca*-Chronologie aus. Dieser Chunk berechnet die *glauca*-Chronologie deshalb ein zweites Mal nur aus den beschrifteten Samples und legt beide Versionen übereinander. Die Korrelation über die gemeinsamen Jahre zeigt, wie ähnlich die beiden Kurven sind.
+
+```{r sensitivity, fig.width=8, fig.height=4}
+glauca_all <- build_chron("Picea glauca")
+glauca_lab <- build_chron("Picea glauca", labelled_only = TRUE)
+glauca_all <- glauca_all[glauca_all$n >= min_n, ]
+glauca_lab <- glauca_lab[glauca_lab$n >= min_n, ]
+
+# Correlation over common years
+common <- merge(glauca_all, glauca_lab, by = "year", suffixes = c("_all", "_lab"))
+cat("Pearson r (all vs. labelled-only), n =", nrow(common), "years:",
+    round(cor(common$rwi_all, common$rwi_lab), 3), "\n")
+
+sens <- rbind(
+  transform(glauca_all, version = "All P. glauca samples (incl. inferred)"),
+  transform(glauca_lab, version = "Labelled P. glauca samples only")
+)
+
+p_sens <- ggplot(sens, aes(year, rwi, colour = version, linetype = version)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60") +
+  geom_line(linewidth = 0.6) +
+  scale_colour_manual(values = c("#1b7837", "#e08214")) +
+  labs(x = "Year", y = "Ring-width index (RWI)", colour = NULL, linetype = NULL) +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "top")
+p_sens
+
+ggsave(file.path(fig_dir, "chron_glauca_sensitivity_labelled_only.png"),
+       p_sens, width = 16, height = 8, units = "cm", dpi = 300)
+```
+
+# 8. Chronologien pro Standort und Art (mindestens `min_n` Serien)
+
+Dieser Abschnitt berechnet für jeden Standort getrennt eine Chronologie je Art. Eine Art-Standort-Kombination wird nur gebildet, wenn mindestens `min_n` Serien vorliegen. Bei weniger Serien würde die Chronologie in keinem Jahr die Mindestanzahl erreichen. Der Vergleich innerhalb eines Standorts ist besonders aussagekräftig, weil Standorteffekte für beide Arten gleich sind.
+
+```{r chron-site}
+build_chron_site <- function(site, sp) {
+  ids <- species_tbl$key[species_tbl$Site == site & species_tbl$species == sp]
+  x   <- rwi_all[, colnames(rwi_all) %in% ids, drop = FALSE]
+
+  # Drop years without any data of this group
+  x <- x[rowSums(!is.na(x)) > 0, , drop = FALSE]
+
+  # Too few series: no year can reach min_n samples
+  if (ncol(x) < min_n) return(NULL)
+
+  ch <- chron(x, prewhiten = FALSE)
+  data.frame(site    = site,
+             species = sp,
+             year    = as.numeric(rownames(ch)),
+             rwi     = ch[[1]],            # first column = standard chronology
+             n       = ch$samp.depth)
+}
+
+# All site x species combinations that occur in the data
+combos <- species_tbl %>% distinct(Site, species)
+
+df_site <- bind_rows(unname(Map(build_chron_site, combos$Site, combos$species)))
+df_site <- df_site[df_site$n >= min_n, ]
+```
+
+Die Tabelle zeigt für jede Kombination die Anzahl der Serien und den Zeitraum. Kombinationen ohne Zeitraum (`NA`) hatten weniger als `min_n` Serien und wurden übersprungen.
+
+```{r chron-site-table}
+n_series <- species_tbl %>% count(Site, species, name = "n_series")
+
+df_site %>%
+  group_by(site, species) %>%
+  summarise(first_year = min(year), last_year = max(year),
+            n_max = max(n), .groups = "drop") %>%
+  full_join(n_series, by = c("site" = "Site", "species")) %>%
+  arrange(site, species) %>%
+  knitr::kable(caption = paste0("Chronologien pro Standort und Art (n >= ", min_n, ")"))
+```
+
+Die erste Abbildung zeigt alle berechneten Chronologien, ein Panel pro Standort.
+
+```{r plot-chron-site, fig.width=10, fig.height=8}
+p_site <- ggplot(df_site, aes(year, rwi, colour = species)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60") +
+  geom_line(linewidth = 0.5) +
+  facet_wrap(~ site, ncol = 3, scales = "free_x") +
+  scale_colour_manual(values = cols) +
+  labs(x = "Year", y = "Ring-width index (RWI)", colour = NULL) +
+  theme_classic(base_size = 10) +
+  theme(legend.position = "top", legend.text = element_text(face = "italic"),
+        strip.background = element_blank(), strip.text = element_text(face = "bold"))
+p_site
+
+ggsave(file.path(fig_dir, "chron_per_site_and_species.png"),
+       p_site, width = 24, height = 20, units = "cm", dpi = 300)
+```
+
+Die zweite Abbildung zeigt nur Standorte, an denen beide Arten eine Chronologie erreichen. Die Tabelle gibt die Korrelation beider Kurven über die gemeinsamen Jahre an.
+
+```{r chron-site-both-table}
+sites_both <- df_site %>% distinct(site, species) %>%
+  count(site) %>% filter(n == 2) %>% pull(site)
+df_both <- df_site[df_site$site %in% sites_both, ]
+
+cor_tbl <- if (nrow(df_both) > 0) {
+  df_both %>%
+    select(site, species, year, rwi) %>%
+    tidyr::pivot_wider(names_from = species, values_from = rwi) %>%
+    group_by(site) %>%
+    summarise(n_years = sum(complete.cases(`Picea glauca`, `Picea mariana`)),
+              r = cor(`Picea glauca`, `Picea mariana`, use = "complete.obs"),
+              .groups = "drop")
+} else {
+  data.frame(site = character(), n_years = integer(), r = numeric())
+}
+
+knitr::kable(cor_tbl, digits = 2,
+             caption = "Korrelation der beiden Artchronologien pro Standort")
+```
+
+```{r plot-chron-site-both, fig.width=8, fig.height=5}
+if (nrow(df_both) > 0) {
+  p_both <- ggplot(df_both, aes(year, rwi, colour = species)) +
+    geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60") +
+    geom_line(linewidth = 0.6) +
+    facet_wrap(~ site, ncol = 1, scales = "free_x") +
+    scale_colour_manual(values = cols) +
+    labs(x = "Year", y = "Ring-width index (RWI)", colour = NULL) +
+    theme_classic(base_size = 10) +
+    theme(legend.position = "top", legend.text = element_text(face = "italic"),
+          strip.background = element_blank(), strip.text = element_text(face = "bold"))
+  print(p_both)
+
+  ggsave(file.path(fig_dir, "chron_glauca_vs_mariana_same_site.png"),
+         p_both, width = 16, height = 6 * length(sites_both), units = "cm", dpi = 300)
+} else {
+  message("No site has both species with at least ", min_n, " series.")
+}
+```
+
+# 9. Einzelabbildungen pro Standort (ohne Mindestanzahl an Serien)
+
+Dieser Abschnitt berechnet für jeden Standort und jede dort vorkommende Art eine Standardchronologie, ohne eine Mindestanzahl an Serien zu verlangen. Dadurch bleibt auch eine selten vertretene Art sichtbar. Gemischte Standorte bekommen zwei Kurven, Standorte mit nur einer Art eine. Der Untertitel nennt die Anzahl der Serien pro Art. Jahre mit weniger als `min_n` Samples sind blass gezeichnet und mit Vorsicht zu lesen.
+
+```{r chron-site-all}
+build_chron_site_all <- function(site, sp) {
+  ids <- species_tbl$key[species_tbl$Site == site & species_tbl$species == sp]
+  x   <- rwi_all[, colnames(rwi_all) %in% ids, drop = FALSE]
+
+  # Drop years without any data of this group
+  x <- x[rowSums(!is.na(x)) > 0, , drop = FALSE]
+
+  ch <- chron(x, prewhiten = FALSE)
+  data.frame(site    = site,
+             species = sp,
+             year    = as.numeric(rownames(ch)),
+             rwi     = ch[[1]],
+             n       = ch$samp.depth)
+}
+
+df_site_all <- bind_rows(unname(Map(build_chron_site_all, combos$Site, combos$species)))
+
+# Number of series per site and species (for the subtitles)
+n_series_tbl <- species_tbl %>% count(Site, species, name = "n_series")
+```
+
+Die Schleife erzeugt für jeden Standort eine Abbildung, zeigt sie im Dokument an und speichert sie als PNG im Unterordner `per_site` des Abbildungsordners.
+
+```{r plot-per-site, fig.width=8, fig.height=3.5}
+site_dir <- file.path(fig_dir, "per_site")
+dir.create(site_dir, recursive = TRUE, showWarnings = FALSE)
+
+for (s in sort(unique(df_site_all$site))) {
+  d   <- df_site_all[df_site_all$site == s, ]
+  cnt <- n_series_tbl[n_series_tbl$Site == s, ]
+  sub <- paste0(cnt$species, ": ", cnt$n_series, " series", collapse = "  |  ")
+
+  p <- ggplot(d, aes(year, rwi, colour = species)) +
+    geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60") +
+    # All years, faint; years with n < min_n stay faint
+    geom_line(linewidth = 0.4, alpha = 0.35) +
+    # Well-supported years (n >= min_n), solid
+    geom_line(data = d[d$n >= min_n, ], linewidth = 0.7) +
+    scale_colour_manual(values = cols) +
+    labs(title = s, subtitle = sub,
+         caption = paste0("Faint line: fewer than ", min_n, " samples per year"),
+         x = "Year", y = "Ring-width index (RWI)", colour = NULL) +
+    theme_classic(base_size = 11) +
+    theme(legend.position = "top", legend.text = element_text(face = "italic"),
+          plot.title = element_text(face = "bold"),
+          plot.caption = element_text(colour = "grey40", size = 8))
+
+  print(p)
+  ggsave(file.path(site_dir, paste0("chron_site_", s, ".png")),
+         p, width = 16, height = 7, units = "cm", dpi = 300)
+}
+```
+
+# 10. Übersichtsabbildung: alle Standorte in einer Grafik
+
+Diese Abbildung fasst die 13 Standorte in je einem Fenster zusammen, jeweils mit einer Kurve pro Art (nur eine Kurve, wenn nur eine Art vorkommt). Ein 14. Fenster zeigt die Chronologie über alle Standorte hinweg, getrennt nach *P. glauca* und *P. mariana*, mit allen Samples der jeweiligen Art (beschriftete und angenommene zusammen). Jahre mit mindestens `min_n` Samples sind kräftig gezeichnet, Jahre mit weniger Samples etwas heller. Die Fensterüberschrift nennt die Anzahl der Serien pro Art (Pg = *P. glauca*, Pm = *P. mariana*). Das letzte Fenster ist umrandet und hellgrau hinterlegt.
+
+Der erste Chunk berechnet die Chronologie über alle Standorte, fügt sie als Standort "All sites" an die Standorttabelle an und erzeugt die Fensterbeschriftungen.
+
+```{r panel-data}
+# Chronologies across all sites (labelled + inferred samples), one per species
+df_total <- bind_rows(lapply(c("Picea glauca", "Picea mariana"), function(sp) {
+  d <- build_chron(sp)        # all samples of the species, no n filter
+  d$site <- "All sites"
+  d
+})) %>% select(site, species, year, rwi, n)
+
+df_panels <- bind_rows(df_site_all, df_total)
+
+# Number of series per site and species for the panel titles
+cnt <- species_tbl %>%
+  count(Site, species) %>%
+  tidyr::pivot_wider(names_from = species, values_from = n, values_fill = 0)
+
+lab <- paste0(cnt$Site, "\nPg ", cnt$`Picea glauca`, " | Pm ", cnt$`Picea mariana`)
+names(lab) <- cnt$Site
+lab["All sites"] <- paste0("All sites\nPg ", sum(cnt$`Picea glauca`),
+                           " | Pm ", sum(cnt$`Picea mariana`))
+
+# Panel order: sites alphabetically, "All sites" last
+panel_order <- c(sort(cnt$Site), "All sites")
+df_panels$panel <- factor(lab[df_panels$site], levels = lab[panel_order])
+```
+
+Der zweite Chunk zeichnet die 14 Fenster (2 Spalten, 7 Reihen) und speichert die Abbildung. Die x-Achse ist pro Fenster frei, weil die Zeiträume der Standorte unterschiedlich sind, die y-Achse ist für alle Fenster gleich.
+
+```{r plot-panels, fig.width=8.5, fig.height=10.2}
+# Figure size in cm
+fig_w <- 21.6
+fig_h <- 26
+
+# Frame + light background for the last panel ("All sites")
+last_panel <- levels(df_panels$panel)[nlevels(df_panels$panel)]
+df_frame <- data.frame(panel = factor(last_panel, levels = levels(df_panels$panel)),
+                       xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf)
+
+p_panels <- ggplot(df_panels, aes(year, rwi, colour = species)) +
+  # Background and outline of the last panel (drawn first, lines on top)
+  geom_rect(data = df_frame, inherit.aes = FALSE,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+            fill = "grey96", colour = "black", linewidth = 0.5) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60", linewidth = 0.4) +
+  # All years; years with n < min_n stay slightly lighter
+  geom_line(linewidth = 0.6, alpha = 0.65) +
+  # Well-supported years (n >= min_n): full colour, thicker
+  geom_line(data = df_panels[df_panels$n >= min_n, ], linewidth = 1.0) +
+  facet_wrap(~ panel, ncol = 2, nrow = 7, scales = "free_x") +
+  scale_colour_manual(values = cols) +
+  coord_cartesian(clip = "off") +   # keep the full frame line visible at the panel edge
+  labs(x = "Year", y = "Ring-width index (RWI)", colour = NULL,
+       caption = paste0("Pg = P. glauca, Pm = P. mariana (number of series). ",
+                        "Lighter line: years with fewer than ", min_n, " samples. ",
+                        "Framed panel: all sites combined.")) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "top", legend.text = element_text(face = "italic"),
+        strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 8, hjust = 0),
+        plot.caption = element_text(colour = "grey40", size = 7),
+        panel.spacing = unit(0.5, "lines"))
+p_panels
+
+# File name must match \figChronSpecies in main.tex
+out_file <- file.path(fig_dir, "chron_all_sites_panels_v6.png")
+ggsave(out_file, p_panels, width = fig_w, height = fig_h, units = "cm", dpi = 300)
+cat("Saved:", out_file, "\n")
+```
+
+# 11. Artvergleich in der Analyseperiode (1978–2021)
+
+Diese Abbildung vergleicht die beiden Standardchronologien (*P. glauca* und *P. mariana*), jeweils über alle Standorte gemittelt, für die Analyseperiode 1978 bis 2021. Die Chronologien werden mit `build_chron()` über den gesamten Zeitraum berechnet und erst danach auf die Analyseperiode zugeschnitten, sodass die Werte pro Jahr unverändert bleiben. Die Tabelle zeigt den Stichprobenumfang in der Periode, und die Korrelation beider Kurven wird ausgegeben.
+
+```{r plot-species-analysis, fig.width=7, fig.height=3.5}
+period <- c(1978, 2021)
+
+df_an <- rbind(build_chron("Picea glauca"), build_chron("Picea mariana"))
+df_an <- df_an[df_an$year >= period[1] & df_an$year <= period[2], ]
+
+# Sample depth in the analysis period and correlation of the two chronologies
+df_an %>%
+  group_by(species) %>%
+  summarise(n_min = min(n), n_max = max(n), .groups = "drop") %>%
+  knitr::kable(caption = "Stichprobenumfang pro Jahr in der Analyseperiode")
+
+wide <- tidyr::pivot_wider(df_an[, c("year", "species", "rwi")],
+                           names_from = species, values_from = rwi)
+cat("Pearson r (P. glauca vs. P. mariana,", period[1], "-", period[2], "):",
+    round(cor(wide$`Picea glauca`, wide$`Picea mariana`, use = "complete.obs"), 2), "\n")
+
+p_period <- ggplot(df_an, aes(year, rwi, colour = species)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60", linewidth = 0.4) +
+  geom_line(linewidth = 1.0) +
+  scale_colour_manual(values = cols) +
+  scale_x_continuous(breaks = seq(1980, 2020, by = 10), limits = period, expand = c(0.01, 0)) +
+  labs(x = "Year", y = "Ring-width index (RWI)", colour = NULL) +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "top", legend.text = element_text(face = "italic"))
+p_period
+
+# File name must match \figChronSpeciesPeriod in main.tex
+ggsave(file.path(fig_dir, "chron_species_analysis_period_1978_2021.png"),
+       p_period, width = 16, height = 8, units = "cm", dpi = 300)
+```

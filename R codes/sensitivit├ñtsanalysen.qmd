@@ -1,0 +1,186 @@
+---
+title: "Hypothese 1 - Sensitivitätsanalysen (Art und Feuchte)"
+author: "Isabel Braun"
+format:
+  pdf:
+    toc: false
+    code-overflow: wrap
+execute:
+  warning: false
+  message: false
+---
+
+Dieses Dokument prüft explorativ, ob das H1-Ergebnis zu den Temperatur-RWI-Korrelationen (2001-2021) stabil bleibt, wenn Standorte ausgeschlossen werden, bei denen Art oder Feuchte mit dem Waldtyp vermischt sind. Es ist eigenständig lauffähig und braucht nur die Datei `H1_results_for_H2.RData`, die am Ende des H1-Dokuments gespeichert wird.
+
+- **main**: alle 13 Standorte (Kontrolle, muss das Hauptmodell reproduzieren)
+- **A_no_pure_black**: ohne die drei reinen Schwarzfichten-Standorte EN23619, EN23614, EN22063
+- **B_no_wet_sites**: ohne die beiden explizit als nass beschriebenen Standorte EN23614, EN23619
+
+## 1 Pakete und Daten laden
+
+```{r}
+# Packages
+library(dplyr)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(knitr)
+
+# Sum-to-zero contrasts, identical to the main H1 analysis (needed for type III tests)
+options(contrasts = c("contr.sum", "contr.poly"))
+options(width = 76)
+
+# Output folder for the result table
+tab_dir <- "D:/Thesis Results structured/Tabellen"
+if (!dir.exists(tab_dir)) dir.create(tab_dir, recursive = TRUE)
+
+# Load the saved H1 results (contains h1_bootstrap_p with the site x month correlations)
+rdata_path <- "D:/Thesis Results structured/statistische Verfahren/H1_results_for_H2.RData"
+if (!file.exists(rdata_path)) {
+  stop("Datei nicht gefunden: ", rdata_path,
+       "\nBitte Pfad pruefen (Ergebnis von 5.2 im H1-Dokument).")
+}
+load(rdata_path)
+stopifnot(exists("h1_bootstrap_p"))
+cat("Objekte geladen. Spalten von h1_bootstrap_p:\n")
+print(names(h1_bootstrap_p))
+```
+
+## 2 Modelldatensatz aufbauen
+
+Gleicher Aufbau wie in Abschnitt 3.2 des H1-Dokuments: Temperaturkorrelationen je Standort und Monat, Fisher-z-Transformation.
+
+```{r}
+h1_model_data <- h1_bootstrap_p %>%
+  filter(variable == "tmean") %>%
+  transmute(
+    site = factor(site),
+    forest_type = factor(forest_type),
+    month_num = as.integer(as.character(month)),
+    r = r
+  ) %>%
+  mutate(
+    month = factor(month_num, levels = 1:12, labels = month.name),
+    z = atanh(r)
+  ) %>%
+  filter(!is.na(r), is.finite(z))
+
+# Quality checks: expected 156 rows, 13 sites, 8 Boreal and 5 Tundra sites
+dim(h1_model_data)
+levels(h1_model_data$forest_type)
+h1_model_data %>% distinct(site, forest_type) %>% count(forest_type)
+h1_model_data %>% distinct(site, forest_type) %>% arrange(forest_type, site)
+```
+
+## 3 Analysefunktion
+
+```{r}
+h1_sensitivity <- function(excluded) {
+  dat <- h1_model_data %>%
+    filter(!site %in% excluded) %>%
+    droplevels()
+
+  m <- lmer(z ~ forest_type * month + (1 | site), data = dat, REML = TRUE)
+  a <- as.data.frame(anova(m, type = 3, ddf = "Satterthwaite"))
+  rn <- rownames(a)
+
+  # Overall boreal minus tundra contrast (one comparison, no adjustment needed)
+  emm_f <- emmeans(m, ~ forest_type)
+  ov <- as.data.frame(summary(pairs(emm_f, adjust = "none"), infer = c(TRUE, TRUE)))
+
+  # Monthly contrasts, unadjusted across months (as in the main analysis)
+  emm_m <- emmeans(m, ~ forest_type | month)
+  by_m <- as.data.frame(summary(pairs(emm_m, adjust = "none"), infer = c(TRUE, TRUE)))
+  jul <- by_m[as.character(by_m$month) == "July", ]
+
+  n_sites <- dat %>% distinct(site, forest_type) %>% count(forest_type)
+
+  data.frame(
+    n_boreal    = n_sites$n[n_sites$forest_type == "Boreal"],
+    n_tundra    = n_sites$n[n_sites$forest_type == "Tundra"],
+    F_forest    = a[rn == "forest_type", "F value"],
+    p_forest    = a[rn == "forest_type", "Pr(>F)"],
+    F_inter     = a[rn == "forest_type:month", "F value"],
+    p_inter     = a[rn == "forest_type:month", "Pr(>F)"],
+    overall_est = ov$estimate,
+    overall_lcl = ov$lower.CL,
+    overall_ucl = ov$upper.CL,
+    overall_p   = ov$p.value,
+    july_est    = jul$estimate,
+    july_lcl    = jul$lower.CL,
+    july_ucl    = jul$upper.CL,
+    july_p      = jul$p.value,
+    months_p_lt_05 = paste(as.character(by_m$month[by_m$p.value < 0.05]), collapse = ", "),
+    singular    = isSingular(m),
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+## 4 Die drei Analysen
+
+```{r}
+sens_specs <- list(
+  main            = character(0),
+  A_no_pure_black = c("EN23619", "EN23614", "EN22063"),
+  B_no_wet_sites  = c("EN23614", "EN23619")
+)
+
+sens_list <- lapply(names(sens_specs), function(nm) {
+  res <- tryCatch(
+    h1_sensitivity(sens_specs[[nm]]),
+    error = function(e) {
+      message("Fehler in Analyse ", nm, ": ", conditionMessage(e))
+      NULL
+    }
+  )
+  if (is.null(res)) return(NULL)
+  cbind(analysis = nm, res, stringsAsFactors = FALSE)
+})
+sens_tab <- do.call(rbind, sens_list)
+sens_tab
+```
+
+```{r}
+# Compact view for the text (rounded)
+kable(
+  data.frame(
+    analysis = sens_tab$analysis,
+    sites = paste0(sens_tab$n_boreal, " / ", sens_tab$n_tundra),
+    F_forest = round(sens_tab$F_forest, 2),
+    p_forest = round(sens_tab$p_forest, 3),
+    F_inter = round(sens_tab$F_inter, 2),
+    p_inter = round(sens_tab$p_inter, 3),
+    overall = sprintf("%.3f [%.3f, %.3f]", sens_tab$overall_est,
+                      sens_tab$overall_lcl, sens_tab$overall_ucl),
+    july = sprintf("%.3f [%.3f, %.3f]", sens_tab$july_est,
+                   sens_tab$july_lcl, sens_tab$july_ucl),
+    july_p = round(sens_tab$july_p, 3)
+  ),
+  caption = "Sensitivity of the H1 results (boreal / tundra sites; estimates on the Fisher-z scale, 95% CI)"
+)
+```
+
+## 5 Kontrolle gegen das Hauptmodell
+
+Die Zeile `main` muss das Hauptmodell aus dem H1-Dokument reproduzieren (F Waldtyp = 7,90, p = 0,017; F Interaktion = 1,49, p = 0,144; Gesamtkontrast = 0,112; Juli = -0,021, p = 0,867).
+
+```{r}
+chk <- sens_tab[sens_tab$analysis == "main", ]
+ok <- c(
+  F_forest   = abs(chk$F_forest - 7.900) < 0.01,
+  F_inter    = abs(chk$F_inter - 1.489) < 0.01,
+  overall    = abs(chk$overall_est - 0.1121) < 0.001,
+  july       = abs(chk$july_est - (-0.0206)) < 0.001
+)
+ok
+if (!all(ok)) warning("Hauptmodell wird nicht reproduziert. Daten, Klassifikation von EN23619 und Kontraste pruefen.")
+```
+
+## 6 Tabelle speichern
+
+```{r}
+write.csv(sens_tab,
+          file.path(tab_dir, "H1_sensitivity_species_moisture.csv"),
+          row.names = FALSE)
+```

@@ -1,0 +1,2068 @@
+---
+title: "Hypothese 3 – Zeitliche Veränderungen von Klima–Wachstums-Beziehungen"
+subtitle: "Vergleich 1978–1999 versus 2000–2021 und explorative Cut-off-Sensitivität"
+author: "Isabel Braun"
+date: today
+lang: de
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  out.width = "90%"
+)
+```
+
+# Zielsetzung
+
+Dieses Skript untersucht Hypothese 3. Es wird geprüft, ob sich die Klima–Wachstums-Beziehungen zwischen einer frühen Periode von 1978 bis 1999 und einer späten Periode von 2000 bis 2021 verändert haben.
+
+Für jeden Standort, Kalendermonat, Klimaparameter und Zeitraum wird die Pearson-Korrelation zwischen Ring-Width Index (RWI) und Klima berechnet. Für die vorab definierte Hauptanalyse wird die Unsicherheit der standortspezifischen Korrelationen mit 95-%-Moving-Block-Bootstrap- Konfidenzintervallen beschrieben.
+
+Ergänzend wird mit Hypothese 3b explorativ untersucht, ob sich der Cut-off mit der größten beobachteten Veränderung der Klima–Wachstums-Beziehung entlang eines Breitengradgradienten verschiebt. Diese Ergänzung ist kein formaler Change-Point-Test.
+
+# Datengrundlage
+
+## Pakete und Rechenmodus
+
+Dieser Abschnitt lädt die benötigten Pakete und legt fest, ob das Dokument schnell zum Testen oder final mit vielen Bootstrap-Replikationen gerechnet wird.
+
+Im Testmodus werden 200 Bootstrap-Replikationen verwendet. Das genügt, um Datenaufbereitung, Modelle, Tabellen und Abbildungen zu prüfen. Für die finale Analyse wird `final_run <- TRUE` gesetzt; dann verwendet der Code 5.000 Bootstrap-Replikationen.
+
+```{r}
+#| label: packages-and-run-mode
+#| echo: true
+
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(readr)
+library(boot)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(ggplot2)
+
+options(width = 100)
+options(contrasts = c("contr.sum", "contr.poly"))
+
+# FALSE = quick test run.
+# TRUE = final main analysis with 5,000 bootstrap replications.
+final_run <- TRUE
+
+bootstrap_R <- if (final_run) 5000L else 200L
+block_length <- 3L
+
+set.seed(123)
+
+cat("=== H3 RUN MODE ===\n")
+cat("Final run:", final_run, "\n")
+cat("Bootstrap replications:", bootstrap_R, "\n")
+cat("Block length:", block_length, "\n")
+
+# Figure folder and a helper that saves a plot (ggplot2 via print()) as
+# PNG (300 dpi) and PDF. Tables go to output_dir (defined in the export chunk).
+fig_dir <- "D:/Thesis Results structured/Abbildungen"
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+# plot_fun: a function without arguments that draws the plot.
+save_figure <- function(name, plot_fun, width = 7, height = 4.5, dpi = 300) {
+  png_file <- file.path(fig_dir, paste0(name, ".png"))
+  pdf_file <- file.path(fig_dir, paste0(name, ".pdf"))
+
+  png(png_file, width = width, height = height, units = "in", res = dpi)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  pdf(pdf_file, width = width, height = height)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  invisible(c(png_file, pdf_file))
+}
+
+# Colours and symbols for forest type, same as in the site map:
+# boreal = dark orange circle, tundra = bright yellow triangle (lines stay black).
+eco_cols   <- c(Boreal = "#D95F02", Tundra = "#FFE600")
+eco_shapes <- c(Boreal = 21, Tundra = 24)
+```
+
+## Masterchronologien laden
+
+Die aktuellen standardisierten Masterchronologien werden direkt aus dem Ergebnisobjekt der Masterchronologien-Pipeline geladen. Damit H3 dieselben Chronologien verwendet wie die übrigen Analysen und nicht versehentlich auf die des statischen Detrending-Verfahrens zugreift.
+
+```{r}
+#| label: master-list-laden
+#| echo: true
+
+results_rds_path <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/results_masterchronologien.rds"
+
+if (!file.exists(results_rds_path)) {
+  stop(
+    paste(
+      "results_masterchronologien.rds was not found:",
+      results_rds_path,
+      "Please run masterchronologien_pipeline_112026.qmd first."
+    )
+  )
+}
+
+results <- readRDS(results_rds_path)
+
+master.list <- lapply(results, function(x) x$final$chron)
+master.list <- Filter(Negate(is.null), master.list)
+
+if (length(master.list) != 13L) {
+  stop(
+    paste(
+      "Exactly 13 master chronologies are expected.",
+      "Found:",
+      length(master.list)
+    )
+  )
+}
+
+cat("Sites with master chronology:", length(master.list), "\n")
+cat("Sites:", paste(names(master.list), collapse = ", "), "\n")
+```
+
+## Wetterdaten laden
+
+Die monatlichen Temperatur- und Niederschlagsdaten werden direkt aus den standortspezifischen Wetterdateien geladen. Die Einlesefunktion verarbeitet deutsche Dezimalzeichen und erzeugt zusätzlich eine Datumsvariable.
+
+```{r}
+#| label: wetterdaten-laden
+#| echo: true
+
+read_weather_file <- function(path) {
+  readr::read_delim(
+    file = path,
+    delim = ";",
+    locale = readr::locale(
+      decimal_mark = ",",
+      grouping_mark = "."
+    ),
+    col_types = readr::cols(
+      year = readr::col_double(),
+      month = readr::col_double(),
+      tmean = readr::col_double(),
+      precip = readr::col_double()
+    )
+  ) %>%
+    mutate(
+      date = as.Date(
+        sprintf("%d-%02d-01", year, month)
+      )
+    )
+}
+
+weather_dir <- "D:/Praktikum AWI/crossdating_isa/wetterdaten"
+
+wetter_liste <- list(
+  EN25021 = read_weather_file(
+    file.path(weather_dir, "EN25021_monthly_all_1880-2022.csv")
+  ),
+  EN25025 = read_weather_file(
+    file.path(weather_dir, "EN25025_monthly_all_1880-2022.csv")
+  ),
+  EN25027 = read_weather_file(
+    file.path(weather_dir, "EN25027_monthly_all_1880-2022.csv")
+  ),
+  EN25040 = read_weather_file(
+    file.path(weather_dir, "EN25040_monthly_all_1880-2022.csv")
+  ),
+  EN24114 = read_weather_file(
+    file.path(weather_dir, "EN24114_monthly_all.csv")
+  ),
+  EN24124 = read_weather_file(
+    file.path(weather_dir, "EN24124_monthly_all.csv")
+  ),
+  EN23619 = read_weather_file(
+    file.path(weather_dir, "EN23619_monthly_all.csv")
+  ),
+  EN23614 = read_weather_file(
+    file.path(weather_dir, "EN23614_monthly_all.csv")
+  ),
+  EN22021 = read_weather_file(
+    file.path(weather_dir, "EN22021_monthly_all.csv")
+  ),
+  EN22033 = read_weather_file(
+    file.path(weather_dir, "EN22033_monthly_all.csv")
+  ),
+  EN22037 = read_weather_file(
+    file.path(weather_dir, "EN22037_monthly_all.csv")
+  ),
+  EN22055 = read_weather_file(
+    file.path(weather_dir, "EN22055_monthly_all.csv")
+  ),
+  EN22063 = read_weather_file(
+    file.path(weather_dir, "EN22063_monthly_all.csv")
+  )
+)
+
+if (length(wetter_liste) != 13L) {
+  stop("wetter_liste does not contain exactly 13 sites.")
+}
+
+if (!setequal(names(master.list), names(wetter_liste))) {
+  stop(
+    paste(
+      "Site names in master.list and wetter_liste do not match.",
+      "Please check the site codes."
+    )
+  )
+}
+
+cat("Weather stations:", length(wetter_liste), "\n")
+```
+
+## Standortinformationen laden
+
+Dieser Abschnitt lädt Standorttyp und Koordinaten. Die Datei wird in einer separaten Umgebung geladen, damit gegebenenfalls enthaltene alte Datenobjekte nicht die aktuell eingelesenen Masterchronologien oder Wetterdaten überschreiben.
+
+```{r}
+#| label: standortinfo-laden
+#| echo: true
+
+site_info_path <- 
+  "D:/Thesis Results structured/statistische Verfahren/h3_prerequisites.RData"
+
+if (!file.exists(site_info_path)) {
+  stop(
+    paste(
+      "File with site_info was not found:",
+      site_info_path
+    )
+  )
+}
+
+site_info_env <- new.env()
+load(site_info_path, envir = site_info_env)
+
+if (!exists("site_info", envir = site_info_env)) {
+  stop("site_info was not found in h3_prerequisites.RData.")
+}
+
+site_info <- get("site_info", envir = site_info_env)
+rm(site_info_env)
+
+required_site_columns <- c(
+  "location",
+  "forest_type",
+  "latitude",
+  "longitude"
+)
+
+missing_site_columns <- required_site_columns[
+  !required_site_columns %in% names(site_info)
+]
+
+if (length(missing_site_columns) > 0) {
+  stop(
+    paste(
+      "site_info does not contain all required columns:",
+      paste(missing_site_columns, collapse = ", ")
+    )
+  )
+}
+
+cat("Rows in site_info:", nrow(site_info), "\n")
+```
+
+# Analyseeinstellungen
+
+Die Hauptanalyse vergleicht zwei Zeiträume mit jeweils 22 Jahren:
+
+-   Early: 1978–1999
+-   Late: 2000–2021
+
+Für die Hauptanalyse wird wie in den ersten beiden Hypothesen auch ein Moving-Block-Bootstrap mit Blöcken aus drei aufeinanderfolgenden Jahren verwendet. Diese Blockstruktur soll mögliche kurzfristige zeitliche Abhängigkeiten innerhalb der Jahreswerte bei der Unsicherheitsschätzung berücksichtigen.
+
+```{r}
+#| label: analyseeinstellungen
+#| echo: true
+
+start_year <- 1978L
+end_year <- 2021L
+
+main_periods <- tibble(
+  period = factor(
+    c("Early", "Late"),
+    levels = c("Early", "Late")
+  ),
+  start_year = c(1978L, 2000L),
+  end_year = c(1999L, 2021L)
+)
+
+main_periods
+```
+
+# Masterdatensatz
+
+## Daten zusammenführen
+
+Der Masterdatensatz enthält für jeden Standort, jedes Jahr und jeden Monat eine Zeile. Der jährliche RWI wird über zwölf Monate wiederholt: Oktober bis Dezember des Vorjahres und Januar bis September des Wachstumsjahres, damit die jährliche Wachstumsreaktion mit monatlichen Klimabedingungen dieses Zeitfensters korreliert werden kann.
+
+```{r}
+#| label: masterdatensatz-aufbauen
+#| echo: true
+
+years <- start_year:end_year
+months <- 1:12
+
+h3_master <- expand.grid(
+  site = names(master.list),
+  year = years,
+  month = months,
+  stringsAsFactors = FALSE
+) %>%
+  as_tibble() %>%
+  left_join(
+    site_info %>%
+      select(location, forest_type, latitude, longitude),
+    by = c("site" = "location")
+  )
+
+rwi_all <- map_dfr(
+  names(master.list),
+  function(site_name) {
+    chronology <- master.list[[site_name]]
+
+    tibble(
+      site = site_name,
+      year = as.integer(rownames(chronology)),
+      RWI = as.numeric(chronology$std)
+    )
+  }
+) %>%
+  filter(
+    year >= start_year,
+    year <= end_year
+  )
+
+weather_all <- map_dfr(
+  names(wetter_liste),
+  function(site_name) {
+    weather_data <- wetter_liste[[site_name]]
+
+    tibble(
+      site = site_name,
+      year = as.integer(weather_data$year),
+      month = as.integer(weather_data$month),
+      tmean = as.numeric(weather_data$tmean),
+      precip = as.numeric(weather_data$precip)
+    )
+  }
+) %>%
+  # Oct-Dec are previous-year climate: assign them to the following growth
+  # year before filtering (the early period therefore starts in Oct 1977)
+  mutate(year = if_else(month >= 10L, year + 1L, year)) %>%
+  filter(
+    year >= start_year,
+    year <= end_year
+  )
+
+h3_master <- h3_master %>%
+  left_join(
+    rwi_all,
+    by = c("site", "year")
+  ) %>%
+  left_join(
+    weather_all,
+    by = c("site", "year", "month")
+  ) %>%
+  mutate(
+    forest_type = factor(
+      forest_type,
+      levels = c("Boreal", "Tundra")
+    )
+  ) %>%
+  arrange(site, year, month)
+```
+
+## Datenvalidierung
+
+Hier wird geprüft, ob der Datensatz alle 13 Standorte und den erwarteten Zeitraum enthält. Fehlende RWI- oder Temperaturwerte führen zu einem Abbruch, da diese Variablen für die Hauptanalyse zwingend benötigt werden. Fehlende Niederschlagswerte werden dokumentiert und bei den jeweiligen Korrelationen ausgeschlossen.
+
+```{r}
+#| label: konsistenzpruefung
+#| echo: true
+
+cat("=== H3 MASTER DATA SET ===\n")
+cat("Dimensions:", paste(dim(h3_master), collapse = " x "), "\n")
+cat("Period:", paste(range(h3_master$year, na.rm = TRUE), collapse = "–"), "\n")
+cat("Sites:", n_distinct(h3_master$site), "\n")
+cat("Missing RWI:", sum(is.na(h3_master$RWI)), "\n")
+cat("Missing temperature:", sum(is.na(h3_master$tmean)), "\n")
+cat("Missing precipitation:", sum(is.na(h3_master$precip)), "\n")
+
+if (
+  min(h3_master$year, na.rm = TRUE) != start_year ||
+  max(h3_master$year, na.rm = TRUE) != end_year
+) {
+  stop("The H3 master data set does not cover exactly 1978–2021.")
+}
+
+if (n_distinct(h3_master$site) != 13L) {
+  stop("The H3 master data set does not contain exactly 13 sites.")
+}
+
+if (any(is.na(h3_master$forest_type))) {
+  stop("At least one site has no forest_type.")
+}
+
+if (sum(is.na(h3_master$RWI)) > 0L) {
+  stop("Missing RWI values found. Check the chronology coverage.")
+}
+
+if (sum(is.na(h3_master$tmean)) > 0L) {
+  stop("Missing temperature values found. Check the weather data.")
+}
+
+h3_completeness <- map_dfr(
+  seq_len(nrow(main_periods)),
+  function(i) {
+    current_period <- main_periods[i, ]
+
+    h3_master %>%
+      filter(
+        year >= current_period$start_year,
+        year <= current_period$end_year
+      ) %>%
+      group_by(site, forest_type) %>%
+      summarise(
+        n_RWI_tmean = sum(complete.cases(RWI, tmean)),
+        n_RWI_precip = sum(complete.cases(RWI, precip)),
+        .groups = "drop"
+      ) %>%
+      mutate(
+        period = current_period$period
+      )
+  }
+)
+
+h3_completeness
+```
+
+# Hauptanalyse
+
+## Funktion für Moving-Block-Bootstrap-Korrelationen
+
+Diese Funktion berechnet für eine Standort-Monat-Klimavariable-Periode:
+
+-   die beobachtete Pearson-Korrelation
+-   den klassischen Pearson-p-Wert als ergänzende Information
+-   ein 95-%-Moving-Block-Bootstrap-Konfidenzintervall
+-   die Anzahl vollständiger Wertepaare
+
+Der Moving-Block-Bootstrap dient nur der Schätzung von Konfidenzintervallen. Es wird bewusst kein Bootstrap-p-Wert berechnet, weil eine Bootstrap-Verteilung der resampleten Korrelationen keine Nullverteilung für die Hypothese einer Korrelation von null darstellt.
+
+```{r}
+#| label: correlation-bootstrap-functions
+#| echo: true
+
+correlation_statistic <- function(data, indices) {
+  d <- data[indices, , drop = FALSE]
+
+  cor(
+    d[, "RWI"],
+    d[, "weather"],
+    use = "complete.obs",
+    method = "pearson"
+  )
+}
+
+bootstrap_one_correlation <- function(
+  dat,
+  site_name,
+  forest,
+  variable_name,
+  month_number,
+  period_name,
+  R = bootstrap_R,
+  block_length = 3L
+) {
+  dat <- dat %>%
+    select(year, RWI, weather) %>%
+    filter(
+      !is.na(RWI),
+      !is.na(weather)
+    ) %>%
+    arrange(year)
+
+  n_complete <- nrow(dat)
+
+  if (n_complete < 10L) {
+    return(
+      tibble(
+        site = site_name,
+        forest_type = as.character(forest),
+        variable = variable_name,
+        month = month_number,
+        month_name = month.name[month_number],
+        period = period_name,
+        r = NA_real_,
+        p_pearson = NA_real_,
+        ci_lower = NA_real_,
+        ci_upper = NA_real_,
+        ci_excludes_zero = NA,
+        n = n_complete
+      )
+    )
+  }
+
+  r_observed <- cor(
+    dat$RWI,
+    dat$weather,
+    method = "pearson"
+  )
+
+  p_pearson <- cor.test(
+    dat$RWI,
+    dat$weather,
+    method = "pearson"
+  )$p.value
+
+  bootstrap_object <- boot::tsboot(
+    tseries = as.matrix(
+      dat %>%
+        select(RWI, weather)
+    ),
+    statistic = correlation_statistic,
+    R = R,
+    l = block_length,
+    sim = "fixed"
+  )
+
+  bootstrap_values <- bootstrap_object$t[, 1]
+  bootstrap_values <- bootstrap_values[
+    is.finite(bootstrap_values)
+  ]
+
+  if (length(bootstrap_values) < 20L) {
+    ci_lower <- NA_real_
+    ci_upper <- NA_real_
+  } else {
+    ci_bounds <- quantile(
+      bootstrap_values,
+      probs = c(0.025, 0.975),
+      na.rm = TRUE,
+      names = FALSE,
+      type = 6
+    )
+
+    ci_lower <- ci_bounds[1]
+    ci_upper <- ci_bounds[2]
+  }
+
+  tibble(
+    site = site_name,
+    forest_type = as.character(forest),
+    variable = variable_name,
+    month = month_number,
+    month_name = month.name[month_number],
+    period = period_name,
+    r = r_observed,
+    p_pearson = p_pearson,
+    ci_lower = ci_lower,
+    ci_upper = ci_upper,
+    ci_excludes_zero = case_when(
+      is.na(ci_lower) | is.na(ci_upper) ~ NA,
+      ci_lower > 0 ~ TRUE,
+      ci_upper < 0 ~ TRUE,
+      TRUE ~ FALSE
+    ),
+    n = n_complete
+  )
+}
+```
+
+## Hauptanalyse durchführen
+
+Die Hauptanalyse berechnet für zwei Zeiträume, 13 Standorte, zwölf Monate und zwei Klimavariablen insgesamt 624 standortspezifische Klima–RWI-Korrelationen.
+
+```{r}
+#| label: hauptanalyse-function
+#| echo: true
+
+run_main_bootstrap_analysis <- function(master_data, period_table) {
+  result_list <- list()
+  counter <- 1L
+
+  total_jobs <- 
+    nrow(period_table) *
+    n_distinct(master_data$site) *
+    12L *
+    2L
+
+  for (period_index in seq_len(nrow(period_table))) {
+    current_period <- period_table[period_index, ]
+
+    period_data <- master_data %>%
+      filter(
+        year >= current_period$start_year,
+        year <= current_period$end_year
+      )
+
+    for (site_name in unique(period_data$site)) {
+      current_forest <- unique(
+        period_data$forest_type[
+          period_data$site == site_name
+        ]
+      )
+
+      for (month_number in 1:12) {
+        for (variable_name in c("tmean", "precip")) {
+          dat <- period_data %>%
+            filter(
+              site == site_name,
+              month == month_number
+            ) %>%
+            transmute(
+              year = year,
+              RWI = RWI,
+              weather = .data[[variable_name]]
+            )
+
+          result_list[[counter]] <- bootstrap_one_correlation(
+            dat = dat,
+            site_name = site_name,
+            forest = current_forest,
+            variable_name = variable_name,
+            month_number = month_number,
+            period_name = as.character(current_period$period),
+            R = bootstrap_R,
+            block_length = block_length
+          )
+
+          if (counter %% 50L == 0L) {
+            cat(
+              "Progress main analysis:",
+              counter,
+              "of",
+              total_jobs,
+              "\n"
+            )
+          }
+
+          counter <- counter + 1L
+        }
+      }
+    }
+  }
+
+  bind_rows(result_list) %>%
+    mutate(
+      forest_type = factor(
+        forest_type,
+        levels = c("Boreal", "Tundra")
+      ),
+      period = factor(
+        period,
+        levels = c("Early", "Late")
+      )
+    ) %>%
+    arrange(variable, period, month, site)
+}
+```
+
+```{r}
+#| label: hauptanalyse
+#| echo: true
+
+cat("Start main analysis:", format(Sys.time()), "\n")
+
+h3_bootstrap_results <- run_main_bootstrap_analysis(
+  master_data = h3_master,
+  period_table = main_periods
+)
+
+cat("End main analysis:", format(Sys.time()), "\n")
+
+# The Benjamini-Hochberg correction is applied only to the classical
+# Pearson p-values. This evaluation is supplementary.
+h3_bootstrap_results <- h3_bootstrap_results %>%
+  group_by(period) %>%
+  mutate(
+    p_fdr_pearson = p.adjust(
+      p_pearson,
+      method = "BH"
+    )
+  ) %>%
+  ungroup()
+
+expected_rows <- 13L * 12L * 2L * 2L
+
+if (nrow(h3_bootstrap_results) != expected_rows) {
+  stop(
+    paste(
+      "Unexpected number of rows in h3_bootstrap_results.",
+      "Expected:",
+      expected_rows,
+      "Received:",
+      nrow(h3_bootstrap_results)
+    )
+  )
+}
+
+h3_bootstrap_summary <- h3_bootstrap_results %>%
+  group_by(period, variable) %>%
+  summarise(
+    n_correlations = n(),
+    minimum_n = min(n, na.rm = TRUE),
+    maximum_n = max(n, na.rm = TRUE),
+    n_ci_excluding_zero = sum(
+      ci_excludes_zero,
+      na.rm = TRUE
+    ),
+    n_fdr_below_005 = sum(
+      p_fdr_pearson < 0.05,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+h3_bootstrap_summary
+```
+
+# Gruppenvergleich
+
+## Fisher-z-Transformation und Mixed-Effects-Modelle
+
+Für die Gruppenanalyse werden die standortspezifischen Korrelationen auf die Fisher-z-Skala transformiert. Temperatur und Niederschlag werden getrennt analysiert.
+
+Die Modelle enthalten Periode, Vegetationszone, Monat sowie alle Interaktionen als feste Effekte. Der Standort wird als zufälliger Interzept berücksichtigt, weil pro Standort mehrere monatliche Korrelationen und beide Zeiträume vorliegen.
+
+```{r}
+#| label: mixed-effects-modelle
+#| echo: true
+
+h3_model_data <- h3_bootstrap_results %>%
+  filter(
+    !is.na(r),
+    abs(r) < 1,
+    is.finite(atanh(r))
+  ) %>%
+  mutate(
+    site = factor(site),
+    month = factor(
+      month,
+      levels = 1:12,
+      labels = month.name
+    ),
+    z = atanh(r)
+  )
+
+h3_temperature_data <- h3_model_data %>%
+  filter(variable == "tmean")
+
+h3_precipitation_data <- h3_model_data %>%
+  filter(variable == "precip")
+
+h3_temperature_model <- lmer(
+  z ~ period * forest_type * month + (1 | site),
+  data = h3_temperature_data,
+  REML = TRUE
+)
+
+h3_precipitation_model <- lmer(
+  z ~ period * forest_type * month + (1 | site),
+  data = h3_precipitation_data,
+  REML = TRUE
+)
+
+h3_temperature_anova <- anova(
+  h3_temperature_model,
+  type = 3,
+  ddf = "Satterthwaite"
+)
+
+h3_precipitation_anova <- anova(
+  h3_precipitation_model,
+  type = 3,
+  ddf = "Satterthwaite"
+)
+
+cat("=== TYPE III ANOVA: TEMPERATURE ===\n")
+print(h3_temperature_anova)
+
+cat("\n=== TYPE III ANOVA: PRECIPITATION ===\n")
+print(h3_precipitation_anova)
+```
+
+## Geschätzte Periodenmittelwerte
+
+Die geschätzten Randmittel zeigen modellbasierte mittlere Klima–RWI-Korrelationen für frühe und späte Periode, getrennt nach Vegetationszone. Die Schätzungen werden von der Fisher-z-Skala auf die Korrelationsskala zurücktransformiert.
+
+```{r}
+#| label: periodenmittelwerte-kontraste
+#| echo: true
+
+h3_temperature_emm <- emmeans(
+  h3_temperature_model,
+  ~ period | forest_type
+)
+
+h3_temperature_emm_r <- summary(
+  h3_temperature_emm,
+  infer = c(TRUE, TRUE)
+) %>%
+  as.data.frame() %>%
+  mutate(
+    r_estimate = tanh(emmean),
+    r_ci_lower = tanh(lower.CL),
+    r_ci_upper = tanh(upper.CL)
+  )
+
+h3_temperature_period_contrasts <- contrast(
+  h3_temperature_emm,
+  method = "pairwise",
+  adjust = "holm"
+)
+
+h3_precipitation_emm <- emmeans(
+  h3_precipitation_model,
+  ~ period | forest_type
+)
+
+h3_precipitation_emm_r <- summary(
+  h3_precipitation_emm,
+  infer = c(TRUE, TRUE)
+) %>%
+  as.data.frame() %>%
+  mutate(
+    r_estimate = tanh(emmean),
+    r_ci_lower = tanh(lower.CL),
+    r_ci_upper = tanh(upper.CL)
+  )
+
+h3_precipitation_period_contrasts <- contrast(
+  h3_precipitation_emm,
+  method = "pairwise",
+  adjust = "holm"
+)
+
+cat("=== MODEL-BASED PERIOD MEANS: TEMPERATURE ===\n")
+print(h3_temperature_emm_r)
+
+cat("\n=== PERIOD CONTRASTS: TEMPERATURE ===\n")
+print(h3_temperature_period_contrasts)
+
+cat("\n=== MODEL-BASED PERIOD MEANS: PRECIPITATION ===\n")
+print(h3_precipitation_emm_r)
+
+cat("\n=== PERIOD CONTRASTS: PRECIPITATION ===\n")
+print(h3_precipitation_period_contrasts)
+```
+
+# Standortspezifische Veränderungen
+
+Für jede Kombination aus Standort, Monat und Klimavariable werden die Korrelationen der frühen und späten Periode zusammengeführt.
+
+Die zeitliche Veränderung wird als Differenz zwischen der Korrelation der späten und der frühen Periode berechnet. Der Wert `delta_r` entspricht somit dem Korrelationswert der Periode Late minus dem Korrelationswert der Periode Early.
+
+Positive Werte von `delta_r` bedeuten, dass die Klima–RWI-Beziehung in der späten Periode positiver beziehungsweise weniger negativ war. Negative Werte bedeuten entsprechend eine negativere beziehungsweise weniger positive Beziehung.
+
+```{r}
+#| label: standortspezifische-veraenderungen
+#| echo: true
+
+h3_change_table <- h3_bootstrap_results %>%
+  select(
+    site,
+    forest_type,
+    variable,
+    month,
+    month_name,
+    period,
+    r,
+    p_pearson,
+    p_fdr_pearson,
+    ci_lower,
+    ci_upper,
+    ci_excludes_zero,
+    n
+  ) %>%
+  pivot_wider(
+    names_from = period,
+    values_from = c(
+      r,
+      p_pearson,
+      p_fdr_pearson,
+      ci_lower,
+      ci_upper,
+      ci_excludes_zero,
+      n
+    ),
+    names_sep = "_"
+  ) %>%
+  mutate(
+    delta_r = r_Late - r_Early,
+    delta_z = atanh(r_Late) - atanh(r_Early),
+    absolute_delta_r = abs(delta_r),
+    direction_change = case_when(
+      is.na(delta_r) ~ NA_character_,
+      delta_r > 0 ~ "More positive or less negative",
+      delta_r < 0 ~ "More negative or less positive",
+      TRUE ~ "No change"
+    )
+  ) %>%
+  arrange(
+    variable,
+    month,
+    site
+  )
+
+h3_largest_changes <- h3_change_table %>%
+  filter(!is.na(delta_r)) %>%
+  arrange(desc(absolute_delta_r))
+
+head(
+  h3_largest_changes %>%
+    select(
+      site,
+      forest_type,
+      variable,
+      month_name,
+      r_Early,
+      r_Late,
+      delta_r,
+      n_Early,
+      n_Late
+    ),
+  30
+)
+```
+
+# Abbildung der Hauptanalyse
+
+Diese Grafik zeigt mittlere standortspezifische Klima–RWI-Korrelationen nach Monat, Zeitraum und Vegetationszone. Die Fehlerbalken sind t-basierte 95-%-Konfidenzintervalle zwischen Standorten und dienen ausschließlich der Visualisierung der zwischenstandörtlichen Streuung.
+
+```{r}
+#| label: fig-klimasensitivitaet
+#| fig-cap: "Mean site-specific climate-RWI correlations by month, vegetation zone and period. Error bars show t-based 95% confidence intervals between sites."
+
+h3_plot_data <- h3_model_data %>%
+  group_by(
+    variable,
+    period,
+    forest_type,
+    month
+  ) %>%
+  summarise(
+    mean_r = mean(r, na.rm = TRUE),
+    sd_r = sd(r, na.rm = TRUE),
+    n_sites = sum(!is.na(r)),
+    se_r = sd_r / sqrt(n_sites),
+    ci_lower = mean_r -
+      qt(0.975, df = n_sites - 1) * se_r,
+    ci_upper = mean_r +
+      qt(0.975, df = n_sites - 1) * se_r,
+    .groups = "drop"
+  )
+
+h3_main_plot <- ggplot(
+  h3_plot_data %>%
+    mutate(month = factor(month, levels = month.name[c(10:12, 1:9)])),
+  aes(
+    x = month,
+    y = mean_r,
+    group = interaction(period, forest_type),
+    linetype = period,
+    shape = forest_type
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linewidth = 0.4,
+    linetype = "dashed",
+    colour = "grey45"
+  ) +
+  geom_line(
+    linewidth = 0.8,
+    colour = "black"
+  ) +
+  geom_point(
+    aes(fill = forest_type),
+    size = 2.8,
+    colour = "black",
+    stroke = 0.5
+  ) +
+  scale_fill_manual(values = eco_cols, name = "Forest type") +
+  scale_shape_manual(values = eco_shapes, name = "Forest type") +
+  geom_errorbar(
+    aes(
+      ymin = ci_lower,
+      ymax = ci_upper
+    ),
+    width = 0.15,
+    colour = "black"
+  ) +
+  facet_wrap(
+    ~ variable,
+    ncol = 1,
+    labeller = as_labeller(
+      c(
+        tmean = "Temperature",
+        precip = "Precipitation"
+      )
+    )
+  ) +
+  geom_vline(xintercept = 3.5, linetype = "dotted", colour = "grey40") +
+  scale_x_discrete(
+    labels = function(x) substr(x, 1, 3)
+  ) +
+  labs(
+    x = "Month (Oct-Dec: previous year)",
+    y = "Mean climate–RWI correlation (r)",
+    linetype = "Period",
+    shape = "Forest type"
+  ) +
+  theme_classic(base_size = 12)
+
+h3_main_plot
+
+save_figure("H3_monthly_climate_RWI_correlations_early_vs_late",
+            function() print(h3_main_plot), width = 10, height = 8)
+```
+
+# Explorative Cut-off-Sensitivität
+
+## Konzept
+
+Die Hauptanalyse verwendet den vorab definierten Split 1999/2000. Zusätzlich werden alternative Cut-offs zwischen 1997/1998 und 2002/2003 untersucht.
+
+Für diese explorative Analyse werden nur beobachtete Pearson-Korrelationen berechnet. Es wird bewusst kein Bootstrap wiederholt, weil diese Analyse nicht testen soll, ob ein bestimmtes Jahr einen statistisch abgesicherten Umbruch darstellt. Sie beschreibt lediglich, bei welchem Cut-off die größte beobachtete Korrelationsänderung auftritt.
+
+## Funktion für schnelle Pearson-Korrelationen
+
+```{r}
+#| label: cutoff-correlation-function
+#| echo: true
+
+calculate_period_correlations <- function(master_data, period_table) {
+  results_list <- list()
+  counter <- 1L
+
+  for (period_row in seq_len(nrow(period_table))) {
+    current_period <- period_table[period_row, ]
+
+    period_data <- master_data %>%
+      filter(
+        year >= current_period$start_year,
+        year <= current_period$end_year
+      )
+
+    for (site_name in unique(period_data$site)) {
+      current_forest <- unique(
+        period_data$forest_type[
+          period_data$site == site_name
+        ]
+      )
+
+      for (month_number in 1:12) {
+        for (variable_name in c("tmean", "precip")) {
+          dat <- period_data %>%
+            filter(
+              site == site_name,
+              month == month_number
+            ) %>%
+            transmute(
+              RWI = RWI,
+              weather = .data[[variable_name]]
+            ) %>%
+            filter(
+              !is.na(RWI),
+              !is.na(weather)
+            )
+
+          r_value <- if (nrow(dat) >= 10L) {
+            cor(
+              dat$RWI,
+              dat$weather,
+              method = "pearson"
+            )
+          } else {
+            NA_real_
+          }
+
+          results_list[[counter]] <- tibble(
+            site = site_name,
+            forest_type = as.character(current_forest),
+            variable = variable_name,
+            month = month_number,
+            month_name = month.name[month_number],
+            period = as.character(current_period$period),
+            r = r_value,
+            n = nrow(dat)
+          )
+
+          counter <- counter + 1L
+        }
+      }
+    }
+  }
+
+  bind_rows(results_list) %>%
+    mutate(
+      forest_type = factor(
+        forest_type,
+        levels = c("Boreal", "Tundra")
+      ),
+      period = factor(
+        period,
+        levels = c("Early", "Late")
+      )
+    )
+}
+```
+
+## Alternative Cut-offs berechnen
+
+```{r}
+#| label: cutoff-sensitivitaet
+#| echo: true
+
+cutoff_years <- 1997:2002
+
+h3_cutoff_results <- map_dfr(
+  cutoff_years,
+  function(split_year) {
+    current_periods <- tibble(
+      period = factor(
+        c("Early", "Late"),
+        levels = c("Early", "Late")
+      ),
+      start_year = c(1978L, as.integer(split_year + 1L)),
+      end_year = c(as.integer(split_year), 2021L)
+    )
+
+    calculate_period_correlations(
+      master_data = h3_master,
+      period_table = current_periods
+    ) %>%
+      mutate(cutoff = split_year)
+  }
+)
+
+h3_cutoff_change_table <- h3_cutoff_results %>%
+  select(
+    cutoff,
+    site,
+    forest_type,
+    variable,
+    month,
+    month_name,
+    period,
+    r,
+    n
+  ) %>%
+  pivot_wider(
+    names_from = period,
+    values_from = c(r, n),
+    names_sep = "_"
+  ) %>%
+  mutate(
+    delta_r = r_Late - r_Early,
+    absolute_delta_r = abs(delta_r)
+  ) %>%
+  arrange(
+    variable,
+    month,
+    site,
+    cutoff
+  )
+
+h3_strongest_cutoff <- h3_cutoff_change_table %>%
+  filter(!is.na(absolute_delta_r)) %>%
+  group_by(
+    site,
+    forest_type,
+    variable,
+    month,
+    month_name
+  ) %>%
+  slice_max(
+    order_by = absolute_delta_r,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  arrange(
+    variable,
+    month,
+    cutoff,
+    site
+  )
+
+cat("Alternative cut-offs:", paste(cutoff_years, collapse = ", "), "\n")
+cat("Rows in cut-off results:", nrow(h3_cutoff_results), "\n")
+```
+
+## Heatmap der Cut-off-Sensitivität
+
+Die Heatmap zeigt die beobachtete Korrelationsänderung für jeden Standort, Monat und alternativen Cut-off. Positive Werte zeigen eine positivere Klima–RWI- Beziehung in der späten Periode. Negative Werte zeigen eine negativere Beziehung. Jede Kachel entspricht damit der Differenz zwischen der Pearson-Korrelation der späten und der frühen Teilperiode für eine bestimmte Kombination aus Standort, Kalendermonat, Klimavariable und zeitlichem Trennpunkt. Ein Cut-off von 1999 bedeutet beispielsweise, dass die Korrelationen für 1978–1999 mit denen für 2000–2021 verglichen werden. Die Farbintensität beschreibt die Größe der beobachteten Veränderung, während helle Kacheln auf nur geringe Unterschiede zwischen den beiden Zeiträumen hinweisen. Die Darstellung ermöglicht es, zu beurteilen, ob ähnliche zeitliche Veränderungen über mehrere Standorte oder Monate hinweg auftreten oder ob die Muster überwiegend standortspezifisch und heterogen sind. Da sich die Zeiträume der benachbarten Cut-offs stark überlappen, dient die Heatmap ausschließlich der explorativen Sensitivitätsanalyse und stellt keinen formalen statistischen Test eines eindeutigen Umbruchzeitpunkts dar.
+
+```{r}
+#| label: fig-cutoff-heatmap
+#| fig-width: 6.5
+#| fig-height: 8
+#| fig-cap:
+#|   - "Exploratory sensitivity analysis of the cut-off year (temperature): difference in climate-RWI correlations (late minus early) by site and month as a function of the last year of the early period."
+#|   - "As above, for precipitation."
+
+# Everything in ONE chunk, so that p_heat_1 / p_heat_2 exist before use.
+library(dplyr)
+library(ggplot2)
+
+# ---------- Check input ----------
+needed  <- c("site", "variable", "month_name", "cutoff", "delta_r")
+missing <- setdiff(needed, names(h3_cutoff_change_table))
+if (length(missing) > 0) {
+  stop("Columns missing in h3_cutoff_change_table: ", paste(missing, collapse = ", "))
+}
+
+# ---------- Prepare data (new object, h3_cutoff_change_table stays unchanged) ----------
+heat_tab <- h3_cutoff_change_table %>%
+  mutate(
+    # growth-year order (previous Oct ... Sep), otherwise ggplot sorts alphabetically
+    month_name = factor(month_name, levels = month.name[c(10:12, 1:9)],
+                        labels = c(paste(month.abb[10:12], "(prev.)"),
+                                   month.abb[1:9])),
+    # cut-off as full year number
+    cutoff_f   = factor(cutoff)
+  )
+
+# Common, symmetric colour scale so that all heatmaps are directly comparable
+lim <- max(abs(heat_tab$delta_r), na.rm = TRUE)
+
+# Fixed order of the variables: temperature first, then precipitation
+# (arranging by variable alone would put "precip" before "tmean").
+vars <- intersect(c("tmean", "precip"), unique(as.character(heat_tab$variable)))
+var_labels <- c(tmean = "Temperature", precip = "Precipitation")
+
+# ---------- Plot function ----------
+plot_cutoff_heatmap <- function(var) {
+  d <- filter(heat_tab, variable == var)
+
+  ggplot(d, aes(x = cutoff_f, y = site, fill = delta_r)) +
+    geom_tile(colour = "white", linewidth = 0.3) +
+    # 4 columns x 3 rows instead of 12 panels side by side
+    facet_wrap(~ month_name, ncol = 4) +
+    scale_fill_gradient2(
+      low = "steelblue4", mid = "white", high = "firebrick3",
+      midpoint = 0, limits = c(-lim, lim), na.value = "grey90",
+      name = expression(Delta * r),
+      guide = guide_colourbar(
+        title.position = "left",
+        barwidth  = unit(6, "cm"),
+        barheight = unit(0.4, "cm")
+      )
+    ) +
+    scale_y_discrete(limits = rev) +      # first site at the top
+    labs(
+      x     = "Last year of early period",
+      y     = "Site",
+      title = unname(var_labels[var])
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      panel.grid       = element_blank(),
+      panel.spacing    = unit(0.4, "lines"),
+      strip.background = element_rect(fill = "grey92", colour = "grey60"),
+      strip.text       = element_text(face = "bold", size = 9),
+      axis.text.x      = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 7),
+      axis.text.y      = element_text(size = 7),
+      legend.position  = "bottom",
+      plot.title       = element_text(face = "bold", size = 11)
+    )
+}
+
+# ---------- Create plots ----------
+p_heat_1 <- plot_cutoff_heatmap(vars[1])
+p_heat_2 <- if (length(vars) >= 2) plot_cutoff_heatmap(vars[2]) else NULL
+
+# Old object name is kept so that downstream code keeps working
+h3_cutoff_heatmap   <- p_heat_1
+h3_cutoff_heatmap_2 <- p_heat_2
+
+# ---------- Save (PNG 300 dpi + PDF) in the figure folder ----------
+save_figure("H3_cutoff_heatmap_temperature", function() print(p_heat_1),
+            width = 16 / 2.54, height = 20 / 2.54)
+if (!is.null(p_heat_2)) {
+  save_figure("H3_cutoff_heatmap_precipitation", function() print(p_heat_2),
+              width = 16 / 2.54, height = 20 / 2.54)
+}
+
+# ---------- Display ----------
+print(p_heat_1)
+if (!is.null(p_heat_2)) print(p_heat_2)
+```
+
+## Stabilität des Early–Late-Kontrasts über alle Cut-offs
+
+Ergänzende Berechnung zur Stabilität: Hängt das H3-Ergebnis von der Wahl des Cut-off-Jahres ab? Dafür werden (1) das Vorzeichen von Δr über alle Cut-offs, (2) die Übereinstimmung mit dem Haupt-Cut-off 1999, (3) die mittlere Veränderung je Cut-off und (4) die Tests des Mixed-Effects-Modells für jeden Cut-off getrennt ausgewertet.
+
+```{r}
+#| label: cutoff-stabilitaet
+#| echo: true
+
+h3_table_dir <- "D:/Thesis Results structured/Tabellen/H3_temporal_climate_growth"
+dir.create(h3_table_dir, recursive = TRUE, showWarnings = FALSE)
+
+main_cutoff <- 1999L   # last year of the early period in the main analysis
+
+# ---------- (1) Sign of delta_r across all cut-off years ----------
+# One row per site x variable x month; "consistent" = delta_r has the same
+# sign (all positive or all negative) for every cut-off year.
+cutoff_sign_by_combo <- h3_cutoff_change_table %>%
+  filter(cutoff %in% cutoff_years) %>%
+  group_by(site, forest_type, variable, month, month_name) %>%
+  summarise(
+    n_cutoffs  = sum(!is.na(delta_r)),
+    n_positive = sum(delta_r > 0, na.rm = TRUE),
+    n_negative = sum(delta_r < 0, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    complete        = n_cutoffs == length(cutoff_years),
+    sign_consistent = if_else(
+      complete,
+      n_positive == n_cutoffs | n_negative == n_cutoffs,
+      NA
+    )
+  )
+
+cutoff_sign_summary <- cutoff_sign_by_combo %>%
+  group_by(variable) %>%
+  summarise(
+    n_combinations        = n(),
+    n_complete            = sum(complete),
+    n_sign_consistent     = sum(sign_consistent, na.rm = TRUE),
+    share_sign_consistent = n_sign_consistent / n_complete,
+    .groups = "drop"
+  )
+
+# ---------- (2) Agreement with the main cut-off (1999) ----------
+main_delta <- h3_cutoff_change_table %>%
+  filter(cutoff == main_cutoff) %>%
+  select(site, variable, month, delta_main = delta_r)
+
+cutoff_agreement <- h3_cutoff_change_table %>%
+  filter(cutoff %in% cutoff_years, cutoff != main_cutoff) %>%
+  left_join(main_delta, by = c("site", "variable", "month")) %>%
+  group_by(variable, cutoff) %>%
+  summarise(
+    n_combinations         = sum(!is.na(delta_r) & !is.na(delta_main)),
+    share_same_sign        = mean(
+      sign(delta_r) == sign(delta_main),
+      na.rm = TRUE
+    ),
+    spearman_rho_with_main = cor(
+      delta_r, delta_main,
+      method = "spearman", use = "complete.obs"
+    ),
+    .groups = "drop"
+  )
+
+# ---------- (3) Mean shift per cut-off ----------
+cutoff_mean_shift <- h3_cutoff_change_table %>%
+  filter(cutoff %in% cutoff_years) %>%
+  group_by(variable, forest_type, cutoff) %>%
+  summarise(
+    mean_delta_r   = mean(delta_r, na.rm = TRUE),
+    share_positive = mean(delta_r > 0, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ---------- (4) Mixed-effects model refitted for every cut-off ----------
+# Same model as in the main analysis (z ~ period * forest_type * month +
+# (1 | site)), but with the correlations of the respective cut-off.
+cutoff_model_tests <- map_dfr(cutoff_years, function(split_year) {
+  map_dfr(c("tmean", "precip"), function(var_name) {
+
+    model_data <- h3_cutoff_results %>%
+      filter(
+        cutoff == split_year,
+        variable == var_name,
+        !is.na(r),
+        abs(r) < 1
+      ) %>%
+      mutate(
+        site        = factor(site),
+        forest_type = factor(forest_type, levels = c("Boreal", "Tundra")),
+        period      = factor(period, levels = c("Early", "Late")),
+        month       = factor(month, levels = 1:12, labels = month.name),
+        z           = atanh(r)
+      )
+
+    fit <- lmer(
+      z ~ period * forest_type * month + (1 | site),
+      data = model_data,
+      REML = TRUE
+    )
+
+    anova_table <- as.data.frame(
+      anova(fit, type = 3, ddf = "Satterthwaite")
+    )
+
+    tibble(
+      cutoff   = split_year,
+      variable = var_name,
+      term     = rownames(anova_table),
+      F_value  = anova_table[["F value"]],
+      p_value  = anova_table[["Pr(>F)"]]
+    )
+  })
+})
+
+cutoff_model_tests_wide <- cutoff_model_tests %>%
+  filter(term %in% c("period", "period:forest_type",
+                     "period:month", "period:forest_type:month")) %>%
+  select(variable, cutoff, term, p_value) %>%
+  pivot_wider(names_from = term, values_from = p_value) %>%
+  arrange(variable, cutoff)
+
+# ---------- Output ----------
+cat("=== SIGN CONSISTENCY OF DELTA R ACROSS CUT-OFFS ===\n")
+print(cutoff_sign_summary)
+
+cat("\n=== AGREEMENT WITH MAIN CUT-OFF", main_cutoff, "===\n")
+print(cutoff_agreement)
+
+cat("\n=== MEAN DELTA R PER CUT-OFF ===\n")
+print(cutoff_mean_shift)
+
+cat("\n=== P-VALUES OF THE MIXED MODEL PER CUT-OFF ===\n")
+print(cutoff_model_tests_wide)
+
+# Key figures for the thesis text (Section 4.3)
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("%.3f", p))
+
+for (var_name in c("tmean", "precip")) {
+  sign_row <- filter(cutoff_sign_summary, variable == var_name)
+  period_p <- filter(cutoff_model_tests, variable == var_name, term == "period")$p_value
+
+  cat(sprintf(
+    "\n%s: %d of %d site-month combinations (%.0f %%) have the same sign of delta r for all cut-offs %d-%d; period main effect p ranges from %s to %s.\n",
+    var_name,
+    sign_row$n_sign_consistent, sign_row$n_complete,
+    100 * sign_row$share_sign_consistent,
+    min(cutoff_years), max(cutoff_years),
+    fmt_p(min(period_p)), fmt_p(max(period_p))
+  ))
+}
+
+# ---------- Save tables ----------
+write_csv(cutoff_sign_by_combo,
+          file.path(h3_table_dir, "H3_cutoff_sign_consistency_by_combination.csv"))
+write_csv(cutoff_sign_summary,
+          file.path(h3_table_dir, "H3_cutoff_sign_consistency_summary.csv"))
+write_csv(cutoff_agreement,
+          file.path(h3_table_dir, "H3_cutoff_agreement_with_main_cutoff.csv"))
+write_csv(cutoff_mean_shift,
+          file.path(h3_table_dir, "H3_cutoff_mean_shift.csv"))
+write_csv(cutoff_model_tests,
+          file.path(h3_table_dir, "H3_cutoff_mixed_model_tests.csv"))
+```
+
+# Hypothese 3b: Breitengradgradient
+
+## Mittlere Veränderung je Standort und Cut-off
+
+H3b nutzt nur die Cut-offs von 1997 bis 2001, also zwei Jahre vor bis zwei Jahre nach dem Hauptsplit 1999/2000.
+
+Für jeden Standort und jede Klimavariable wird die mittlere absolute Veränderung der zwölf monatlichen Korrelationsänderungen berechnet. Dazu werden zunächst für jeden Monat die absoluten Differenzen zwischen später und früher Periode bestimmt und anschließend über alle verfügbaren Monate gemittelt.
+
+```{r}
+#| label: h3b-mittlere-veraenderung
+#| echo: true
+
+h3b_cutoffs <- 1997:2001
+
+h3b_site_cutoff_summary <- h3_cutoff_change_table %>%
+  filter(cutoff %in% h3b_cutoffs) %>%
+  group_by(
+    site,
+    forest_type,
+    variable,
+    cutoff
+  ) %>%
+  summarise(
+    mean_abs_delta_r = mean(
+      absolute_delta_r,
+      na.rm = TRUE
+    ),
+    mean_delta_r = mean(
+      delta_r,
+      na.rm = TRUE
+    ),
+    sd_abs_delta_r = sd(
+      absolute_delta_r,
+      na.rm = TRUE
+    ),
+    n_months = sum(
+      !is.na(absolute_delta_r)
+    ),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    site_info %>%
+      select(location, latitude, longitude),
+    by = c("site" = "location")
+  ) %>%
+  arrange(
+    variable,
+    latitude,
+    cutoff
+  )
+
+expected_h3b_rows <- 13L * 2L * length(h3b_cutoffs)
+
+if (nrow(h3b_site_cutoff_summary) != expected_h3b_rows) {
+  warning(
+    paste(
+      "Unexpected number of rows in H3b.",
+      "Expected:",
+      expected_h3b_rows,
+      "Received:",
+      nrow(h3b_site_cutoff_summary)
+    )
+  )
+}
+
+h3b_site_cutoff_summary %>%
+  summarise(
+    minimum_months = min(n_months, na.rm = TRUE),
+    maximum_months = max(n_months, na.rm = TRUE),
+    missing_latitude = sum(is.na(latitude))
+  )
+```
+
+## Stärkster Cut-off je Standort
+
+Für jeden Standort und jede Klimavariable wird der Cut-off mit der größten mittleren absoluten Korrelationsänderung bestimmt.
+
+```{r}
+#| label: h3b-staerkster-cutoff
+#| echo: true
+
+h3b_strongest_cutoff <- h3b_site_cutoff_summary %>%
+  group_by(
+    site,
+    forest_type,
+    variable,
+    latitude,
+    longitude
+  ) %>%
+  slice_max(
+    order_by = mean_abs_delta_r,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  arrange(
+    variable,
+    latitude
+  )
+
+if (nrow(h3b_strongest_cutoff) != 26L) {
+  warning(
+    paste(
+      "26 rows are expected for H3b.",
+      "Received:",
+      nrow(h3b_strongest_cutoff)
+    )
+  )
+}
+
+h3b_strongest_cutoff
+```
+
+## Spearman-Test mit Breitengrad
+
+Die Spearman-Rangkorrelation prüft explorativ, ob höhere Breitengrade mit späteren oder früheren Cut-offs der stärksten beobachteten Veränderung verbunden sind.
+
+```{r}
+#| label: h3b-spearman
+#| echo: true
+
+h3b_spearman_results <- h3b_strongest_cutoff %>%
+  group_by(variable) %>%
+  group_modify(
+    ~ {
+      test_result <- cor.test(
+        .x$latitude,
+        .x$cutoff,
+        method = "spearman",
+        exact = FALSE
+      )
+
+      tibble(
+        n_sites = nrow(.x),
+        spearman_rho = unname(test_result$estimate),
+        p_value = test_result$p.value,
+        alternative = test_result$alternative
+      )
+    }
+  ) %>%
+  ungroup() %>%
+  mutate(
+    p_fdr = p.adjust(
+      p_value,
+      method = "BH"
+    ),
+    expected_direction = case_when(
+      spearman_rho > 0 ~
+        "Positive: later strongest cut-offs at higher latitudes",
+      spearman_rho < 0 ~
+        "Negative: earlier strongest cut-offs at higher latitudes",
+      TRUE ~
+        "No monotonic latitude relationship"
+    )
+  )
+
+h3b_spearman_results
+```
+
+## Zusammenstellung der Spearman-Ergebnisse
+
+Bereitet ρ und die p-Werte (roh und FDR-korrigiert) aus `h3b_spearman_results` auf. Der Test läuft auf dem Breitengrad gegen das Cut-off-Jahr der stärksten mittleren Veränderung (nicht gegen die Stärke der Änderung). Da nur die Cut-offs 1997–2001 zur Wahl stehen, entstehen viele Rang-Gleichstände, daher `exact = FALSE`.
+
+```{r}
+#| label: h3b-spearman-bericht
+#| echo: true
+
+fmt_p_text <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("= %.3f", p))
+
+# Number of distinct cut-off values per variable (many ties = low resolution)
+h3b_cutoff_ties <- h3b_strongest_cutoff %>%
+  group_by(variable) %>%
+  summarise(n_distinct_cutoffs = n_distinct(cutoff), .groups = "drop")
+
+h3b_spearman_report <- h3b_spearman_results %>%
+  left_join(h3b_cutoff_ties, by = "variable") %>%
+  mutate(
+    variable_label = recode(
+      variable,
+      tmean  = "temperature",
+      precip = "precipitation"
+    ),
+    latex_text = sprintf(
+      "%s ($\\rho = %.2f$, $p %s$, $p_{\\mathrm{FDR}} %s$)",
+      variable_label, spearman_rho, fmt_p_text(p_value), fmt_p_text(p_fdr)
+    )
+  ) %>%
+  arrange(match(variable, c("tmean", "precip")))
+
+h3b_spearman_report %>%
+  select(variable, n_sites, n_distinct_cutoffs,
+         spearman_rho, p_value, p_fdr)
+
+cat("\nLaTeX fragment for main.tex (Section 4.4):\n")
+cat(paste(h3b_spearman_report$latex_text, collapse = " and "), "\n")
+
+write_csv(
+  h3b_spearman_report %>% select(-latex_text),
+  file.path(
+    "D:/Thesis Results structured/Tabellen/H3_temporal_climate_growth",
+    "H3b_spearman_latitude_tests_report.csv"
+  )
+)
+```
+
+# H3b-Abbildungen
+
+## Breitengrad und stärkster Cut-off
+
+```{r}
+#| label: fig-h3b-latitude
+#| fig-cap: "Exploratively determined cut-off year with the strongest mean absolute change in the climate-RWI relationship, plotted against latitude."
+
+h3b_latitude_plot <- ggplot(
+  h3b_strongest_cutoff,
+  aes(
+    x = latitude,
+    y = cutoff,
+    shape = forest_type
+  )
+) +
+  geom_point(
+    aes(fill = forest_type),
+    size = 3.4,
+    colour = "black",
+    stroke = 0.5
+  ) +
+  scale_fill_manual(values = eco_cols, name = "Forest type") +
+  scale_shape_manual(values = eco_shapes, name = "Forest type") +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    colour = "black",
+    linewidth = 0.8
+  ) +
+  facet_wrap(
+    ~ variable,
+    ncol = 1,
+    labeller = as_labeller(
+      c(
+        tmean = "Temperature",
+        precip = "Precipitation"
+      )
+    )
+  ) +
+  scale_y_continuous(
+    breaks = h3b_cutoffs
+  ) +
+  labs(
+    x = "Latitude (decimal degrees north)",
+    y = "Cut-off year with strongest mean absolute change",
+    shape = "Forest type"
+  ) +
+  theme_classic(base_size = 12)
+
+h3b_latitude_plot
+
+save_figure("H3b_latitude_strongest_cutoff",
+            function() print(h3b_latitude_plot), width = 8, height = 8)
+```
+
+## Stärke der Veränderung nach Cut-off
+
+```{r}
+#| label: fig-h3b-cutoff-strength
+#| fig-cap: "Exploratory mean absolute change in the climate-RWI relationship per site across alternative cut-off years."
+
+h3b_cutoff_strength_plot <- ggplot(
+  h3b_site_cutoff_summary,
+  aes(
+    x = cutoff,
+    y = mean_abs_delta_r,
+    group = site,
+    linetype = forest_type
+  )
+) +
+  geom_line(
+    linewidth = 0.7,
+    colour = "grey35"
+  ) +
+  geom_point(
+    aes(fill = forest_type, shape = forest_type),
+    size = 2.6,
+    colour = "black",
+    stroke = 0.4
+  ) +
+  scale_fill_manual(values = eco_cols, name = "Forest type") +
+  scale_shape_manual(values = eco_shapes, name = "Forest type") +
+  facet_wrap(
+    ~ variable,
+    ncol = 1,
+    labeller = as_labeller(
+      c(
+        tmean = "Temperature",
+        precip = "Precipitation"
+      )
+    )
+  ) +
+  scale_x_continuous(
+    breaks = h3b_cutoffs
+  ) +
+  labs(
+    x = "Last year of early period",
+    y = "Mean absolute temporal change across months",
+    linetype = "Forest type"
+  ) +
+  theme_classic(base_size = 12)
+
+h3b_cutoff_strength_plot
+
+save_figure("H3b_cutoff_strength_by_site",
+            function() print(h3b_cutoff_strength_plot), width = 9, height = 8)
+```
+
+# Kompakte Ergebnisübersicht
+
+Dieser Abschnitt gibt nur die zentralen Modellresultate und die größten standortspezifischen Veränderungen aus. Die vollständigen Tabellen werden als CSV-Dateien gespeichert und nicht vollständig im PDF ausgegeben.
+
+```{r}
+#| label: ergebnisse-ansehen
+#| echo: true
+
+cat("\n========================================\n")
+cat("H3: TEMPORAL CHANGES IN CLIMATE-RWI RELATIONSHIPS\n")
+cat("========================================\n")
+
+cat("\n--- Temperature: Type III ANOVA ---\n")
+print(h3_temperature_anova)
+
+cat("\n--- Precipitation: Type III ANOVA ---\n")
+print(h3_precipitation_anova)
+
+cat("\n--- Temperature: model-based period means ---\n")
+print(
+  h3_temperature_emm_r %>%
+    select(
+      forest_type,
+      period,
+      r_estimate,
+      r_ci_lower,
+      r_ci_upper,
+      p.value
+    ) %>%
+    mutate(
+      across(
+        c(
+          r_estimate,
+          r_ci_lower,
+          r_ci_upper,
+          p.value
+        ),
+        ~ round(.x, 3)
+      )
+    )
+)
+
+cat("\n--- Precipitation: model-based period means ---\n")
+print(
+  h3_precipitation_emm_r %>%
+    select(
+      forest_type,
+      period,
+      r_estimate,
+      r_ci_lower,
+      r_ci_upper,
+      p.value
+    ) %>%
+    mutate(
+      across(
+        c(
+          r_estimate,
+          r_ci_lower,
+          r_ci_upper,
+          p.value
+        ),
+        ~ round(.x, 3)
+      )
+    )
+)
+
+cat("\n--- 30 largest site-specific changes ---\n")
+print(
+  head(
+    h3_largest_changes %>%
+      select(
+        site,
+        forest_type,
+        variable,
+        month_name,
+        r_Early,
+        r_Late,
+        delta_r,
+        n_Early,
+        n_Late
+      ),
+    30
+  )
+)
+
+cat("\n========================================\n")
+cat("H3b: EXPLORATORY CUT-OFF ANALYSIS\n")
+cat("========================================\n")
+
+print(h3b_spearman_results)
+```
+
+# Limitationen
+
+Die Hauptanalyse basiert auf standortspezifischen Zeitreihen mit begrenzter Länge. Der Moving-Block-Bootstrap soll mögliche kurzfristige zeitliche Abhängigkeiten berücksichtigen, ersetzt aber keinen formalen kausalen Test.
+
+Die klassischen Pearson-p-Werte und ihre Benjamini-Hochberg-Korrektur werden nur ergänzend berichtet. Die Interpretation sollte sich vorrangig an den Effektgrößen, Bootstrap-Konfidenzintervallen, dem Gruppenmodell und der Konsistenz über Standorte orientieren.
+
+Die Cut-off-Sensitivitätsanalyse ist explorativ. Sie identifiziert den Cut-off mit der größten beobachteten Veränderung, aber keinen statistisch gesicherten Umbruchzeitpunkt.
+
+# Datenexport
+
+Alle zentralen Tabellen, Modellobjekte und Grafiken werden gespeichert: Tabellen als CSV im Ordner `D:/Thesis Results structured/Tabellen/H3_temporal_climate_growth`, Abbildungen (PNG mit 300 dpi und PDF) im Ordner `D:/Thesis Results structured/Abbildungen`. Alle Beschriftungen darin sind auf Englisch. Dadurch bleiben die Ergebnisse für Tabellen, Abbildungen und den Ergebnisteil der Masterarbeit reproduzierbar.
+
+```{r}
+#| label: datenexport
+#| echo: true
+
+output_dir <- "D:/Thesis Results structured/Tabellen/H3_temporal_climate_growth"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+write_csv(
+  h3_completeness,
+  file.path(output_dir, "H3_completeness_by_period.csv")
+)
+
+write_csv(
+  h3_bootstrap_results,
+  file.path(output_dir, "H3_main_bootstrap_results.csv")
+)
+
+write_csv(
+  h3_bootstrap_summary,
+  file.path(output_dir, "H3_main_bootstrap_summary.csv")
+)
+
+write_csv(
+  h3_change_table,
+  file.path(output_dir, "H3_site_level_changes_early_vs_late.csv")
+)
+
+write_csv(
+  h3_cutoff_results,
+  file.path(output_dir, "H3_exploratory_cutoff_correlations.csv")
+)
+
+write_csv(
+  h3_cutoff_change_table,
+  file.path(output_dir, "H3_exploratory_cutoff_changes.csv")
+)
+
+write_csv(
+  h3_strongest_cutoff,
+  file.path(output_dir, "H3_strongest_cutoff_site_month_variable.csv")
+)
+
+write_csv(
+  h3b_site_cutoff_summary,
+  file.path(output_dir, "H3b_site_cutoff_summary.csv")
+)
+
+write_csv(
+  h3b_strongest_cutoff,
+  file.path(output_dir, "H3b_strongest_cutoff_by_latitude.csv")
+)
+
+write_csv(
+  h3b_spearman_results,
+  file.path(output_dir, "H3b_spearman_latitude_tests.csv")
+)
+
+saveRDS(
+  h3_temperature_model,
+  file.path(output_dir, "H3_temperature_mixed_model.rds")
+)
+
+saveRDS(
+  h3_precipitation_model,
+  file.path(output_dir, "H3_precipitation_mixed_model.rds")
+)
+
+save(
+  h3_master,
+  h3_completeness,
+  h3_bootstrap_results,
+  h3_bootstrap_summary,
+  h3_model_data,
+  h3_temperature_model,
+  h3_precipitation_model,
+  h3_change_table,
+  h3_cutoff_results,
+  h3_cutoff_change_table,
+  h3_strongest_cutoff,
+  h3b_site_cutoff_summary,
+  h3b_strongest_cutoff,
+  h3b_spearman_results,
+  file = file.path(
+    output_dir,
+    "H3_full_analysis_objects.RData"
+  )
+)
+
+# Model tables: Type III ANOVA, period means (emmeans) and period contrasts
+anova_to_table <- function(a) {
+  a <- as.data.frame(a)
+  cbind(term = rownames(a), a)
+}
+
+write_csv(
+  anova_to_table(h3_temperature_anova),
+  file.path(output_dir, "H3_temperature_anova_type3.csv")
+)
+
+write_csv(
+  anova_to_table(h3_precipitation_anova),
+  file.path(output_dir, "H3_precipitation_anova_type3.csv")
+)
+
+write_csv(
+  h3_temperature_emm_r,
+  file.path(output_dir, "H3_temperature_period_means_emm.csv")
+)
+
+write_csv(
+  h3_precipitation_emm_r,
+  file.path(output_dir, "H3_precipitation_period_means_emm.csv")
+)
+
+write_csv(
+  as.data.frame(h3_temperature_period_contrasts),
+  file.path(output_dir, "H3_temperature_period_contrasts.csv")
+)
+
+write_csv(
+  as.data.frame(h3_precipitation_period_contrasts),
+  file.path(output_dir, "H3_precipitation_period_contrasts.csv")
+)
+
+write_csv(
+  h3_largest_changes,
+  file.path(output_dir, "H3_largest_site_level_changes.csv")
+)
+
+write_csv(
+  h3_plot_data,
+  file.path(output_dir, "H3_main_plot_data.csv")
+)
+
+writeLines(
+  capture.output(sessionInfo()),
+  con = file.path(
+    output_dir,
+    "H3_session_info.txt"
+  )
+)
+
+cat("=== H3 EXPORT FINISHED ===\n")
+cat("Table folder:\n", output_dir, "\n")
+cat("Figure folder:\n", fig_dir, "\n")
+```
+
+```{r}
+ring <- subset(h3_master, site == "EN22021" & year == 1990 & month == 11)$tmean
+w <- wetter_liste$EN22021
+ring == subset(w, year == 1989 & month == 11)$tmean  # erwartet: TRUE
+ring == subset(w, year == 1990 & month == 11)$tmean  # erwartet: FALSE
+```

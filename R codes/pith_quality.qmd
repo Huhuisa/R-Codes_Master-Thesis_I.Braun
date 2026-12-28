@@ -1,0 +1,722 @@
+---
+title: "Pith-Qualitätsprüfung der Proben"
+subtitle: "Vollständigkeitscheck und Plausibilitätsbewertung der Markpunkt-Schätzungen (nur Zielarten)"
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+# Ziel
+
+Dieses Dokument prüft für alle Proben der Zielarten (Fichten: PIGL, PIMA), ob eine Markpunkt-Schätzung (Pith-Schätzung, `DistanceToPith`) vorliegt, und bewertet zusätzlich, **wie plausibel** diese Schätzung jeweils ist. Es baut auf dem Dokument "Herausfiltern der Proben ohne Kern" auf, erweitert es aber um zwei Punkte:
+
+1.  **Artenfilter**: Es werden ausschließlich Proben der Zielarten (PIGL, PIMA) berücksichtigt, konsistent mit der aktualisierten Hauptpipeline (`masterchronologien_pipeline_112026.qmd`). Nicht-Zielarten (Birke, Espe, Küstenkiefer) fließen nicht in die Auswertung ein.
+2.  **Qualitätsbewertung statt reiner Ja/Nein-Prüfung**: Statt nur festzustellen, ob überhaupt eine Pith-Schätzung existiert, wird für jede Probe berechnet, *wie groß* der geschätzte Anteil an der Gesamt-Ringserie ist, und ob weitere Warnsignale (z. B. "rotten center", "double stem" im Dateinamen) vorliegen. Proben, die eine dieser Bedingungen verletzen, werden als **fragwürdig** markiert und in einer eigenen Übersicht sowie einem eigenen Excel-Tabellenblatt aufgelistet.
+
+Alle Tabellen dieses Dokuments werden im Ordner `D:/Thesis Results structured/Tabellen` gespeichert (Excel-Datei mit vier Tabellenblättern sowie zusätzlich als CSV-Dateien mit dem Prefix `pith_quality_`). Alle Beschriftungen (Tabellenblätter, Statusbezeichnungen, Begründungen, Captions) sind auf Englisch.
+
+# Pakete laden
+
+```{r}
+#| label: pakete
+# Loads stringr (species detection, path helpers), dplR (not strictly
+# needed here but kept for consistency with the pipeline), and openxlsx
+# (multi-sheet Excel export).
+library(stringr)
+library(dplR)
+library(openxlsx)
+```
+
+# Voraussetzung: Standort-Konfigurationen und Hilfsfunktionen laden
+
+`site_configs` wird direkt aus den gespeicherten Pipeline-Ergebnissen rekonstruiert, damit dieses Dokument nicht die komplette Pipeline (Einlesen aller 13 Standorte, Clusteranalyse) erneut durchlaufen muss. Die Hilfsfunktionen `filter_valid_pos_files()`, `rename_core()` und `has_year()` werden aus der separat gespeicherten `standort_setup.RData` geladen.
+
+```{r}
+#| label: setup-laden
+# site_configs is rebuilt directly from the pipeline's saved results, no
+# need to source the whole pipeline just for this.
+results_rds_path <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/results_masterchronologien.rds"
+
+if (!file.exists(results_rds_path)) {
+  stop(
+    "Could not find results_masterchronologien.rds at:\n  ",
+    results_rds_path
+  )
+}
+
+results <- readRDS(results_rds_path)
+
+# One config list per site, e.g. site_configs[["EN22021"]]$path
+site_configs <- lapply(results, function(r) r$config)
+names(site_configs) <- names(results)
+
+# The basic helper functions still need to come from wherever they're
+# defined, e.g. the standort-setup export from the pipeline.
+load("D:/Thesis Results structured/statistische Verfahren/standort_setup.RData")
+
+if (!exists("filter_valid_pos_files")) {
+  stop(
+    "Function 'filter_valid_pos_files()' not found. ",
+    "Please define it in this document or load it with source()."
+  )
+}
+if (!exists("rename_core")) {
+  stop(
+    "Function 'rename_core()' not found. ",
+    "Please define it in this document or load it with source()."
+  )
+}
+
+```
+
+## Artenfilter definieren
+
+Die Funktionen zur Artenerkennung (`extract_species()`, `filter_target_species()`) werden hier identisch zur Pipeline definiert, damit dieses Dokument unabhängig lauffähig ist.
+
+```{r}
+#| label: artenfilter-definieren
+# Known species codes in the file names and the target species of the
+# thesis. Must be identical to the configuration in the main pipeline.
+species_codes  <- c("PIGL", "PIMA", "PICO", "POTR", "BENE")
+target_species <- c("PIGL", "PIMA")
+
+# Extracts the species code from a file name (first match among the
+# known codes, case-insensitive).
+extract_species <- function(filename) {
+  found <- species_codes[str_detect(toupper(filename), species_codes)]
+  if (length(found) == 0) return(NA_character_)
+  found[1]
+}
+
+# Keeps files whose species is in target_species, plus files without a
+# recognisable species code (conservative: not dropped automatically,
+# only reported for manual checking). Only files explicitly recognised
+# as non-target species are removed.
+filter_target_species <- function(file_paths, target = target_species) {
+  species <- vapply(file_paths, extract_species, character(1))
+  dropped <- file_paths[!is.na(species) & !species %in% target]
+  unknown <- file_paths[is.na(species)]
+
+  if (length(dropped) > 0) {
+    message("Removed (non-target species): ", length(dropped), " file(s):\n  ",
+            paste(basename(dropped), collapse = "\n  "))
+  }
+  if (length(unknown) > 0) {
+    warning("Species not recognisable from file name, file is KEPT - ",
+            "please check manually (", length(unknown), " file(s)):\n  ",
+            paste(basename(unknown), collapse = "\n  "))
+  }
+
+  file_paths[is.na(species) | species %in% target]
+}
+```
+
+## Hilfsfunktion `read_pos()` definieren
+
+Die Prüfung auf Platzierungsfehler (weiter unten) liest die Ringbreiten mit `read_pos()` aus den `.pos`-Dateien. Diese Funktion ist (wie der Artenfilter) nicht Teil der exportierten `standort_setup.RData` und wird deshalb hier identisch zur Hauptpipeline definiert.
+
+```{r}
+#| label: funktion-read-pos
+read_pos <- function(filename, precision = 1, lastyeargiven = NULL) {
+
+  message("Reading CooRecorder .pos file: ", filename)
+  alllinesin <- readLines(filename)
+
+  # --- find header lines ---
+  lastheaderline <- max(grep("#C", alllinesin))
+
+  # --- pith information (distance + number of years to the pith) ---
+  centreinformation <- unlist(strsplit(
+    alllinesin[grep("DistanceToPith", alllinesin)], split = "="
+  ))
+  if (!is.null(centreinformation)) {
+    centreinformation <- unlist(strsplit(centreinformation, split = ";"))
+  }
+
+  distancepith <- 0
+  numyearspith <- 0
+  if (!is.null(centreinformation) && length(centreinformation) > 0) {
+    distancepith <- as.numeric(gsub(",", ".",
+                     centreinformation[grep("DistanceToPith", centreinformation) + 1]))
+    numyearspith <- as.numeric(gsub(",", ".",
+                     centreinformation[grep("YearsToPith", centreinformation) + 1]))
+  }
+
+  # --- determine the end date (last ring) ---
+  if (length(grep("DATED", alllinesin)) == 0) {
+    warning("Last ring not dated. In CooRecorder, select the last ring, ",
+            "press 'Y' and set the year: ", filename)
+  }
+  lastyear <- if (!is.null(lastyeargiven)) {
+    lastyeargiven
+  } else {
+    as.numeric(gsub("#C DATED", "", alllinesin[grep("DATED", alllinesin)]))
+  }
+
+  # --- extract ring-border coordinates ---
+  ringbordercoords <- alllinesin[-c(1:lastheaderline)]
+
+  # ... mark gaps and strip markers
+  wheregaps <- grep("#%gap", ringbordercoords)
+  ringbordercoords <- gsub("#%gap", "", gsub("D", "", ringbordercoords))
+
+  # ... drop trailing comments after "#"
+  ringbordercoords <- vapply(ringbordercoords, function(x) {
+    unlist(strsplit(x, split = "#"))[1]
+  }, character(1))
+
+  # ... rows with 3 instead of 2 coordinates mark a "shift"
+  whichshiftedrings <- which(
+    vapply(ringbordercoords, function(x) length(unlist(strsplit(x, split = ","))), integer(1)) == 3
+  )
+
+  ringbordercoordssplit <- strsplit(ringbordercoords, split = "  ")
+
+  # --- compute ring widths from coordinate distances (bark to pith) ---
+  distanceout <- NULL
+  for (i in seq_len(length(ringbordercoords) - 1)) {
+
+    if (i %in% whichshiftedrings) {
+      # for a shift: use the second coordinate as the start point
+      xstart <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i]][2], split = ","))[1])
+      ystart <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i]][2], split = ","))[2])
+    } else {
+      xstart <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i]][1], split = ","))[1])
+      ystart <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i]][1], split = ","))[2])
+    }
+    xend <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i + 1]][1], split = ","))[1])
+    yend <- as.numeric(unlist(strsplit(ringbordercoordssplit[[i + 1]][1], split = ","))[2])
+
+    distanceout <- c(distanceout, sqrt((xend - xstart)^2 + (yend - ystart)^2) / precision)
+  }
+
+  # --- close gaps: add up the rings before/after a gap ---
+  if (length(wheregaps) > 0) {
+    gapstart <- wheregaps[c(TRUE, FALSE)]
+    for (g in gapstart) {
+      distanceout[g - 1] <- distanceout[g - 1] + distanceout[g + 1]
+    }
+    distanceout <- distanceout[-wheregaps]
+  }
+
+  # --- add the estimated rings to the pith (evenly distributed) ---
+  if (distancepith > 0) {
+    distanceout <- c(distanceout, rep(distancepith / numyearspith, numyearspith) / precision)
+  }
+
+  # --- assign years and build the result data frame ---
+  yearscovered <- lastyear:(lastyear - length(distanceout) + 1)
+  trwdf <- data.frame(Year = yearscovered, TRW = distanceout)
+  names(trwdf)[2] <- filename
+
+  trwdf
+}
+```
+
+# Proben auf Kernangabe und Pith-Qualität prüfen
+
+Für jeden Standort werden alle `.pos`-Dateien gesucht, auf gültiges Datum (`DATED`) und Zielart (PIGL/PIMA) gefiltert. Für jede verbleibende Probe wird anschließend geprüft:
+
+-   **Ob** überhaupt eine Pith-Schätzung vorliegt (`Has_pith`).
+-   **Wie groß** der geschätzte Anteil an der gesamten Ringserie ist (`Share_estimated` = geschätzte Jahre ÷ Gesamtzahl der Ringe). Ein hoher Anteil bedeutet, dass ein großer Teil der Chronologie nicht gemessen, sondern rechnerisch ergänzt wurde.
+-   **Wie groß** der geschätzte Abstand zum Mark in mm ist (`Distance_pith_mm`). Ein ungewöhnlich großer Wert deutet darauf hin, dass der Bohrkern das Mark deutlich verfehlt hat, wodurch die Extrapolation über eine lange Strecke unsicherer wird.
+-   Ob der Dateiname Hinweise auf **Probleme am Kernbereich** enthält (`Flag_rotten` für "rotten"/"rotten center", `Flag_double_stem` für "double stem"). Beide Zustände widersprechen der Annahme einer regelmäßigen, kreisförmigen Ringgeometrie, auf der die Pith-Schätzung beruht.
+
+```{r}
+#| label: funktion-extract-pith-info
+# Robustly extracts DistanceToPith and YearsToPith from a .pos file's raw
+# lines. Returns 0 for either value (never NA or a zero-length vector) if
+# the tag is missing or malformed, so downstream numeric comparisons never
+# fail with "Argument hat Laenge 0" on files with incomplete pith fields.
+extract_pith_info <- function(lines) {
+  get_value <- function(tag) {
+    hit <- grep("DistanceToPith", lines, value = TRUE)
+    if (length(hit) == 0) return(0)
+    parts <- unlist(strsplit(hit, split = "="))
+    parts <- unlist(strsplit(parts, split = ";"))
+    idx <- grep(tag, parts)
+    if (length(idx) == 0 || (idx[1] + 1) > length(parts)) return(0)
+    val <- suppressWarnings(as.numeric(gsub(",", ".", parts[idx[1] + 1])))
+    if (length(val) == 0 || is.na(val)) return(0)
+    val
+  }
+  list(
+    distancepith = get_value("DistanceToPith"),
+    numyearspith = get_value("YearsToPith")
+  )
+}
+```
+
+```{r}
+#| label: funktion-check-pith
+# Returns one row per valid .pos file (Zielart-gefiltert) for a given site,
+# with the pith presence flag plus the additional plausibility metrics
+# described above. Extends the original check_pith() from "Herausfiltern
+# der Proben ohne Kern", which only checked presence/absence.
+check_pith <- function(config, target = target_species) {
+  all_files <- list.files(
+    path = config$path, recursive = TRUE, pattern = "\\.pos$", full.names = TRUE
+  )
+
+  # Keep only files that pass the existing validity filter (DATED tag)...
+  valid_files <- filter_valid_pos_files(all_files)
+  # ...and restrict to the target species (spruce only).
+  valid_files <- filter_target_species(valid_files, target)
+
+  if (length(valid_files) == 0) return(NULL)
+
+  do.call(rbind, lapply(valid_files, function(f) {
+    lines <- readLines(f, warn = FALSE)
+
+    pith_info    <- extract_pith_info(lines)
+    # coordinate units -> mm (same conversion as in read_pos())
+    distancepith <- pith_info$distancepith / config$precision
+    numyearspith <- pith_info$numyearspith
+    has_pith     <- distancepith > 0
+
+    # --- estimate the total number of rings, to compute the share of
+    #     estimated (vs. measured) rings ---
+    header_hits   <- grep("#C", lines)
+    lastheaderline <- if (length(header_hits) > 0) max(header_hits) else 0
+    n_ring_lines  <- length(lines) - lastheaderline   # measured ring borders
+    n_rings_total <- n_ring_lines + numyearspith       # measured + estimated
+
+    data.frame(
+      Sample           = rename_core(f),
+      Has_pith         = has_pith,
+      Distance_pith_mm = round(distancepith, 2),
+      Years_estimated  = numyearspith,
+      N_rings_total    = n_rings_total,
+      Share_estimated  = if (n_rings_total > 0) round(numyearspith / n_rings_total, 3) else NA,
+      Flag_rotten      = grepl("rotten", f, ignore.case = TRUE),
+      Flag_double_stem = grepl("double.?stem", f, ignore.case = TRUE),
+      File             = f,
+      stringsAsFactors = FALSE
+    )
+  }))
+}
+```
+
+# Übersicht aller Proben erstellen
+
+Die Ergebnisse aller Standorte werden zu einer gemeinsamen Tabelle zusammengeführt.
+
+```{r}
+#| label: uebersicht-erstellen
+# Run check_pith() for every configured site and tag each result with the
+# site name.
+pith_overview_list <- lapply(
+  names(site_configs),
+  function(site) {
+    df <- check_pith(site_configs[[site]])
+    if (is.null(df) || nrow(df) == 0) return(NULL)
+    df$Site <- site
+    df
+  }
+)
+
+# Combine all sites into a single table, dropping empty results.
+pith_overview <- do.call(rbind, Filter(Negate(is.null), pith_overview_list))
+
+if (is.null(pith_overview) || nrow(pith_overview) == 0) {
+  stop(
+    "No valid .pos files of the target species found. ",
+    "Please check the site paths in site_configs."
+  )
+}
+
+# Reorder columns for readability.
+pith_overview <- pith_overview[, c(
+  "Site", "Sample", "Has_pith", "Distance_pith_mm", "Years_estimated",
+  "N_rings_total", "Share_estimated", "Flag_rotten", "Flag_double_stem", "File"
+)]
+
+cat("=== SAMPLE OVERVIEW (target species PIGL/PIMA only) ===\n")
+cat("Inspected .pos files:", nrow(pith_overview), "\n")
+cat("Samples without pith marker:", sum(!pith_overview$Has_pith), "\n")
+cat("Samples with pith marker:", sum(pith_overview$Has_pith), "\n")
+```
+
+# Bewertung der Pith-Schätzungen
+
+Für alle Proben **mit** vorhandener Pith-Schätzung wird nun geprüft, ob diese Schätzung plausibel ist. Eine Probe wird als **fragwürdig** eingestuft, wenn mindestens eine der folgenden Bedingungen zutrifft:
+
+-   **`Share_estimated` \> 0.25**: Mehr als ein Viertel der gesamten Ringserie besteht aus geschätzten (nicht gemessenen) Jahren. Der Schwellenwert ist ein pragmatischer Richtwert; er lässt sich unten leicht anpassen (`threshold_share`).
+-   **`Flag_rotten` = TRUE**: Der Dateiname weist auf einen verrotteten Kernbereich hin — die zugrunde liegende Annahme einer intakten, kreisförmigen Ringgeometrie ist dann nicht mehr gegeben.
+-   **`Flag_double_stem` = TRUE**: Der Dateiname weist auf einen doppelten Stamm/Zwiesel hin — auch hier ist die Kreisgeometrie-Annahme fragwürdig.
+
+Proben **ohne** Pith-Schätzung (`Has_pith = FALSE`) werden separat ausgewiesen, da bei ihnen keine Bewertung der Schätzqualität möglich ist (siehe Abschnitt Tabellenblatt "Without_pith" im Excel-Export).
+
+```{r}
+#| label: fragwuerdige-proben
+# Threshold for the share of estimated (not measured) rings, above which a
+# pith estimate is flagged as questionable. Adjust here if needed.
+threshold_share <- 0.25
+
+# Only samples that actually have a pith estimate can be judged for
+# plausibility; samples without one are handled separately.
+pith_present <- pith_overview[pith_overview$Has_pith, ]
+
+pith_present$Questionable <- (
+  (pith_present$Share_estimated > threshold_share) |
+  pith_present$Flag_rotten |
+  pith_present$Flag_double_stem
+)
+
+# Minimal percent formatter, so this document does not need to depend on
+# the scales package just for one line.
+format_percent <- function(x) paste0(round(x * 100, 1), "%")
+
+# Builds a short, human-readable reason string for one flagged sample
+# (called row-wise below, so all fields arrive as plain scalars).
+build_reason <- function(share_estimated, flag_rotten, flag_double_stem) {
+  reasons <- character(0)
+  if (share_estimated > threshold_share) {
+    reasons <- c(reasons, paste0(
+      "high estimated share (", format_percent(share_estimated), ")"
+    ))
+  }
+  if (flag_rotten)      reasons <- c(reasons, "rotten core area (file name)")
+  if (flag_double_stem) reasons <- c(reasons, "double stem (file name)")
+  paste(reasons, collapse = "; ")
+}
+
+questionable_samples <- pith_present[pith_present$Questionable, ]
+if (nrow(questionable_samples) > 0) {
+  questionable_samples$Reason <- vapply(seq_len(nrow(questionable_samples)), function(i) {
+    build_reason(
+      questionable_samples$Share_estimated[i],
+      questionable_samples$Flag_rotten[i],
+      questionable_samples$Flag_double_stem[i]
+    )
+  }, character(1))
+}
+```
+
+```{r}
+#| label: fragwuerdige-proben-tabelle
+cat("=== QUESTIONABLE PITH ESTIMATES ===\n")
+cat("Threshold for Share_estimated:", threshold_share, "\n")
+cat("Samples with pith estimate in total:", nrow(pith_present), "\n")
+cat("Of which flagged as questionable:", nrow(questionable_samples), "\n\n")
+
+if (nrow(questionable_samples) > 0) {
+  knitr::kable(
+    questionable_samples[order(-questionable_samples$Share_estimated),
+                          c("Site", "Sample", "Share_estimated", "Distance_pith_mm", "Reason")],
+    row.names = FALSE,
+    col.names = c("Site", "Sample", "Estimated share", "Distance to pith (mm)", "Reason"),
+    caption = "Samples with questionable pith estimate, sorted by estimated share (descending).",
+    format = "latex",
+    booktabs = TRUE,
+    longtable = FALSE
+  )
+} else {
+  cat("No questionable samples found.\n")
+}
+```
+
+# Prüfung auf mögliche CooRecorder-Platzierungsfehler
+
+Die bisherige Bewertung (Abschnitt "Bewertung der Pith-Schätzungen") prüft, ob eine Pith-Schätzung *grundsätzlich* unsicher ist (hoher geschätzter Anteil, verrotteter Kern, Zwiesel). Sie sagt aber nichts darüber aus, ob die Schätzung selbst **in sich fehlerhaft** ist — also ob beim Setzen des Pith-Punkts in CooRecorder ein Fehler passiert sein könnte (falscher Maßstab, falsch eingetippte Jahreszahl, Klick an die falsche Stelle).
+
+**Prüflogik:** Ein Baum ändert seine Ringbreite normalerweise nicht sprunghaft von einem Jahr aufs nächste. Die implizite Pith-Ringbreite (`Distance_pith_mm ÷ Years_estimated`) sollte deshalb ungefähr der Breite der unmittelbar angrenzenden, tatsächlich **gemessenen** Ringe derselben Probe entsprechen. Der Vergleich erfolgt bewusst *innerhalb* jeder Probe (innerste gemessene Ringe vs. geschätzte Ringe derselben Probe) — dadurch spielt es keine Rolle, dass die Bäume unterschiedlich alt sind bzw. unterschiedliche absolute Ringbreiten haben; jede Probe wird nur mit sich selbst verglichen.
+
+Eine Probe wird als **Platzierungsfehler-verdächtig** markiert, wenn:
+
+-   die implizite Pith-Ringbreite um mehr als den Faktor `ratio_threshold` (Standard: 3) von der mittleren Breite der innersten `n_inner_rings` gemessenen Ringe (Standard: 5) abweicht — nach oben *oder* unten, **oder**
+-   der geschätzte Abstand zum Mark größer ist als der gesamte gemessene Kernradius der Probe (geometrisch kaum plausibel).
+
+```{r}
+#| label: funktion-check-pith-placement
+# Checks whether the CooRecorder pith estimate is internally consistent
+# with the sample's own innermost measured rings. Flags likely placement
+# errors (wrong scale, mistyped year count, misclicked point) rather than
+# genuine biological uncertainty (that is covered by check_pith() above).
+check_pith_placement <- function(config, target = target_species,
+                                  n_inner_rings = 5, ratio_threshold = 3) {
+
+  all_files <- list.files(config$path, recursive = TRUE, pattern = "\\.pos$", full.names = TRUE)
+  valid_files <- filter_valid_pos_files(all_files)
+  valid_files <- filter_target_species(valid_files, target)
+  if (length(valid_files) == 0) return(NULL)
+
+  do.call(rbind, lapply(valid_files, function(f) {
+    # A read error must not pass silently: the sample would simply vanish
+    # from the placement check. Report it as a warning instead.
+    trw <- tryCatch(
+      read_pos(f, precision = config$precision),
+      error = function(e) {
+        warning("Could not read ", basename(f), ": ", conditionMessage(e))
+        NULL
+      }
+    )
+    if (is.null(trw)) return(NULL)
+
+    lines <- readLines(f, warn = FALSE)
+    pith_info    <- extract_pith_info(lines)
+    # DistanceToPith is stored in coordinate units; read_pos() divides it by
+    # 'precision' to get mm, so the same is done here to compare like with like.
+    distancepith <- pith_info$distancepith / config$precision
+    numyearspith <- pith_info$numyearspith
+
+    # only samples with an actual pith estimate can be checked this way
+    if (distancepith <= 0 || numyearspith <= 0) return(NULL)
+
+    n <- nrow(trw)
+    widths <- trw[[2]]
+
+    # the appended, evenly distributed pith-estimated rings sit at the very
+    # end of the series (oldest years); the rows just before them are the
+    # innermost MEASURED rings, directly adjacent to the pith
+    pith_rows  <- (n - numyearspith + 1):n
+    inner_rows <- seq(max(1, n - numyearspith - n_inner_rings + 1), n - numyearspith)
+
+    if (length(inner_rows) == 0) {
+      return(data.frame(
+        Sample = rename_core(f), File = f,
+        Implied_pith_width = round(distancepith / numyearspith, 4),
+        Mean_inner_width = NA, Ratio = NA, Distance_exceeds_core = NA,
+        Suspect_reason = "too few measured rings before the pith for comparison",
+        stringsAsFactors = FALSE
+      ))
+    }
+
+    implied_pith_width <- distancepith / numyearspith
+    mean_inner_width <- mean(widths[inner_rows], na.rm = TRUE)
+    ratio <- implied_pith_width / mean_inner_width
+
+    measured_radius <- sum(widths[-pith_rows], na.rm = TRUE)
+    distance_exceeds_core <- distancepith > measured_radius
+
+    reasons <- character(0)
+    if (!is.na(ratio) && (ratio > ratio_threshold | ratio < 1 / ratio_threshold)) {
+      reasons <- c(reasons, paste0(
+        "estimated ring width (", round(implied_pith_width, 3),
+        " mm) differs strongly from the innermost ", n_inner_rings,
+        " measured rings (", round(mean_inner_width, 3), " mm; factor ",
+        round(ratio, 1), ")"
+      ))
+    }
+    if (isTRUE(distance_exceeds_core)) {
+      reasons <- c(reasons, "estimated distance to pith larger than the entire measured core radius")
+    }
+
+    data.frame(
+      Sample = rename_core(f), File = f,
+      Implied_pith_width = round(implied_pith_width, 4),
+      Mean_inner_width = round(mean_inner_width, 4),
+      Ratio = round(ratio, 2),
+      Distance_exceeds_core = distance_exceeds_core,
+      Suspect_reason = if (length(reasons) > 0) paste(reasons, collapse = "; ") else NA_character_,
+      stringsAsFactors = FALSE
+    )
+  }))
+}
+```
+
+```{r}
+#| label: pith-placement-auswertung
+placement_check_list <- lapply(names(site_configs), function(site) {
+  df <- check_pith_placement(site_configs[[site]])
+  if (is.null(df) || nrow(df) == 0) return(NULL)
+  df$Site <- site
+  df
+})
+placement_check <- do.call(rbind, Filter(Negate(is.null), placement_check_list))
+
+# Guard against the case where no site produced any placement-check rows
+# at all (e.g. no samples with a pith estimate anywhere) - without this,
+# placement_check would be NULL, and nrow(NULL) is NULL rather than 0,
+# which breaks every downstream if(nrow(...) > 0) check.
+empty_placement_cols <- c("Sample", "File", "Implied_pith_width", "Mean_inner_width",
+                           "Ratio", "Distance_exceeds_core", "Suspect_reason", "Site")
+if (is.null(placement_check)) {
+  placement_check <- setNames(
+    data.frame(matrix(ncol = length(empty_placement_cols), nrow = 0)),
+    empty_placement_cols
+  )
+}
+
+suspect_placement <- placement_check[!is.na(placement_check$Suspect_reason), ]
+
+cat("=== POSSIBLE COORECORDER PLACEMENT ERRORS ===\n")
+cat("Checked samples with pith estimate:", nrow(placement_check), "\n")
+cat("Of which suspicious:", nrow(suspect_placement), "\n\n")
+
+if (nrow(suspect_placement) > 0) {
+  knitr::kable(
+    suspect_placement[order(-abs(log(suspect_placement$Ratio))),
+                       c("Site", "Sample", "Implied_pith_width", "Mean_inner_width",
+                         "Ratio", "Suspect_reason")],
+    row.names = FALSE,
+    col.names = c("Site", "Sample", "Estimated width (mm)", "Mean inner width (mm)",
+                  "Factor", "Reason"),
+    caption = "Samples with suspected CooRecorder placement error of the pith point, sorted by strength of deviation (descending).",
+    format = "latex", booktabs = TRUE, longtable = FALSE
+  )
+} else {
+  cat("No suspicious placements found.\n")
+}
+```
+
+Diese Liste ersetzt keine visuelle Kontrolle vollständig — aber statt alle Proben zu öffnen, reicht es, gezielt die hier aufgeführten (typischerweise eine kleine Minderheit) in CooRecorder nachzuschauen.
+
+# Exporttabellen erstellen
+
+Es werden vier Tabellen für den Excel-Export vorbereitet:
+
+1.  **Without_pith**: Proben ohne jegliche Pith-Schätzung (wie im Vorgängerdokument).
+2.  **With_pith_plausible**: Proben mit Pith-Schätzung, die keine der oben genannten Warnbedingungen erfüllen.
+3.  **With_pith_questionable**: Proben mit Pith-Schätzung, die mindestens eine Warnbedingung erfüllen, inklusive Begründung.
+4.  **Possible_placement_errors**: Proben mit vermutetem CooRecorder-Platzierungsfehler (siehe vorheriger Abschnitt).
+
+```{r}
+#| label: exporttabellen
+# Samples without any pith estimate.
+table_ohne <- pith_overview[!pith_overview$Has_pith,
+                             c("Site", "Sample", "File")]
+
+# Samples with a pith estimate, split into plausible vs. questionable.
+table_mit_plausibel <- pith_present[!pith_present$Questionable,
+  c("Site", "Sample", "Distance_pith_mm", "Years_estimated", "Share_estimated", "File")]
+
+table_mit_fragwuerdig <- questionable_samples[,
+  c("Site", "Sample", "Distance_pith_mm", "Years_estimated", "Share_estimated", "Reason", "File")]
+
+# Samples with a suspected CooRecorder placement error (internal
+# inconsistency between the estimated and the innermost measured rings).
+table_platzierungsfehler <- suspect_placement[,
+  c("Site", "Sample", "Implied_pith_width", "Mean_inner_width", "Ratio", "Suspect_reason", "File")]
+
+cat("=== EXPORT TABLES ===\n")
+cat("Rows in sheet Without_pith:", nrow(table_ohne), "\n")
+cat("Rows in sheet With_pith_plausible:", nrow(table_mit_plausibel), "\n")
+cat("Rows in sheet With_pith_questionable:", nrow(table_mit_fragwuerdig), "\n")
+cat("Rows in sheet Possible_placement_errors:", nrow(table_platzierungsfehler), "\n")
+```
+
+# Excel-Datei exportieren
+
+Alle vier Tabellen werden in einer gemeinsamen Excel-Datei mit vier Tabellenblättern gespeichert. Zusätzlich wird jede Tabelle sowie die vollständige Übersicht aller Proben als CSV-Datei abgelegt.
+
+```{r}
+#| label: excel-export
+output_dir <- "D:/Thesis Results structured/Tabellen"
+
+# Create the output folder if it doesn't exist yet.
+if (!dir.exists(output_dir)) {
+  dir.create(output_dir, recursive = TRUE)
+}
+
+output_file <- file.path(output_dir, "pith_quality_check_target_species.xlsx")
+
+# Write all four tables as separate sheets in one workbook.
+openxlsx::write.xlsx(
+  x = list(
+    Without_pith             = table_ohne,
+    With_pith_plausible      = table_mit_plausibel,
+    With_pith_questionable   = table_mit_fragwuerdig,
+    Possible_placement_errors = table_platzierungsfehler
+  ),
+  file = output_file,
+  overwrite = TRUE
+)
+
+# The same tables (plus the full overview of all samples) as CSV files
+write.csv(table_ohne,             file.path(output_dir, "pith_quality_without_pith.csv"),             row.names = FALSE)
+write.csv(table_mit_plausibel,    file.path(output_dir, "pith_quality_with_pith_plausible.csv"),      row.names = FALSE)
+write.csv(table_mit_fragwuerdig,  file.path(output_dir, "pith_quality_with_pith_questionable.csv"),   row.names = FALSE)
+write.csv(table_platzierungsfehler, file.path(output_dir, "pith_quality_possible_placement_errors.csv"), row.names = FALSE)
+write.csv(pith_overview,          file.path(output_dir, "pith_quality_overview_all_samples.csv"),     row.names = FALSE)
+
+cat("=== EXCEL EXPORT FINISHED ===\n")
+cat("File saved to:\n")
+cat(output_file, "\n")
+```
+
+# Abschlusskontrolle
+
+Zur Kontrolle wird die Anzahl der Proben je Standort, aufgeschlüsselt nach Pith-Status (ohne Schätzung / plausibel / fragwürdig), tabellarisch ausgegeben.
+
+```{r}
+#| label: abschlusskontrolle
+# Build a three-level status column per sample for the cross-tabulation.
+# Sample names are matched together with the site, since the same sample
+# name could in principle occur at two different sites.
+status_levels <- c("Without_pith", "With_pith_plausible", "With_pith_questionable")
+
+pith_overview$Status <- "Without_pith"
+pith_overview$Status[pith_overview$Has_pith] <- "With_pith_plausible"
+is_questionable <- paste(pith_overview$Site, pith_overview$Sample) %in%
+  paste(questionable_samples$Site, questionable_samples$Sample)
+pith_overview$Status[pith_overview$Has_pith & is_questionable] <- "With_pith_questionable"
+pith_overview$Status <- factor(pith_overview$Status, levels = status_levels)
+
+# factor levels make sure all three columns exist, even if a category is empty
+status_tab <- table(Site = pith_overview$Site, Status = pith_overview$Status)
+status_counts <- data.frame(
+  as.data.frame.matrix(status_tab),
+  check.names = FALSE
+)
+status_counts <- cbind(Site = rownames(status_counts), status_counts)
+rownames(status_counts) <- NULL
+
+write.csv(status_counts,
+          file.path(output_dir, "pith_quality_status_counts_per_site.csv"),
+          row.names = FALSE)
+
+knitr::kable(
+  status_counts,
+  row.names = FALSE,
+  caption = "Number of samples per site by pith status.",
+  format = "latex",
+  booktabs = TRUE,
+  longtable = FALSE
+)
+```
+
+```{r}
+# Reihen der finalen Chronologien je Standort
+final_df <- stack(lapply(results, function(r) colnames(r$final$series)))
+names(final_df) <- c("Sample_final", "Site")
+
+sum(sapply(results, function(r) ncol(r$final$series)))   # sollte 288 sein
+nrow(pith_overview)                                       # sollte 293 sein
+
+# Namensformat vergleichen, bevor du abgleichst
+head(final_df$Sample_final); head(pith_overview$Sample)
+
+# Proben, die geprüft wurden, aber nicht in den finalen Chronologien stecken
+key_pith  <- paste(pith_overview$Site, pith_overview$Sample)
+key_final <- paste(final_df$Site, final_df$Sample_final)
+missing_in_final <- pith_overview[!key_pith %in% key_final, c("Site", "Sample", "File")]
+missing_in_final
+
+# Gegenprobe, sollte 0 Zeilen haben
+final_df[!key_final %in% key_pith, ]
+```
+
+```{r}
+dup <- pith_overview[duplicated(key_pith) | duplicated(key_pith, fromLast = TRUE),
+                     c("Site", "Sample", "File")]
+dup
+```

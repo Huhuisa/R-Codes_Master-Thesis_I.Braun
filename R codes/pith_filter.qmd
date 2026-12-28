@@ -1,0 +1,300 @@
+---
+title: "Herausfiltern der Proben ohne Kern"
+author: ""
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+# Ziel
+
+Es wird geprüft, ob die vorhandenen `.pos`-Dateien eine Markpunkt-Angabe (`DistanceToPith`) enthalten. Anschließend werden die vollständigen Speicherorte der Proben ohne Kernangabe und der Proben mit Kernangabe in einer Excel-Datei mit zwei Tabellenblättern gespeichert. Alle Tabellen dieses Dokuments werden im Ordner `D:/Thesis Results structured/Tabellen` abgelegt; die Beschriftungen darin (Spalten, Tabellenblätter, Überschriften) sind auf Englisch.
+
+# Pakete laden
+
+Für den Excel-Export mit mehreren Tabellenblättern wird das Paket `openxlsx` geladen.
+
+```{r}
+#| label: pakete-laden
+
+# Needed for writing multi-sheet Excel files
+library(openxlsx)
+```
+
+# Voraussetzung: Standort-Konfigurationen laden
+
+Die Objekte `site_configs`, `filter_valid_pos_files()` und `rename_core()` werden aus den Ergebnissen der Pipeline (`masterchronologien_pipeline_112026.qmd`) geladen: `site_configs` wird aus der gespeicherten Datei `results_masterchronologien.rds` rekonstruiert, die beiden Funktionen stammen aus `standort_setup.RData`.
+
+```{r}
+#| label: voraussetzungen-laden
+
+# site_configs is rebuilt directly from the pipeline's saved results,
+# no need to source the whole pipeline just for this.
+# The path is the one the pipeline writes to (see "Ergebnisse speichern"
+# in masterchronologien_pipeline_112026.qmd).
+results_rds_path <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/results_masterchronologien.rds"
+
+if (!file.exists(results_rds_path)) {
+  stop(
+    "Could not find results_masterchronologien.rds at:\n  ",
+    results_rds_path
+  )
+}
+
+results <- readRDS(results_rds_path)
+
+# One config list per site, e.g. site_configs[["EN22021"]]$path
+site_configs <- lapply(results, function(r) r$config)
+names(site_configs) <- names(results)
+
+# The two helper functions still need to come from wherever they're
+# defined, e.g. the standort-setup export from the pipeline
+load("D:/Thesis Results structured/statistische Verfahren/standort_setup.RData")
+
+if (!exists("filter_valid_pos_files")) {
+  stop(
+    "Function 'filter_valid_pos_files()' not found. ",
+    "Please define it in this document or load it with source()."
+  )
+}
+
+if (!exists("rename_core")) {
+  stop(
+    "Function 'rename_core()' not found. ",
+    "Please define it in this document or load it with source()."
+  )
+}
+```
+
+# Proben auf Kernangabe prüfen
+
+Für jede Standort-Konfiguration werden alle `.pos`-Dateien gesucht. Anschließend wird überprüft, ob die Markpunkt-Angabe `DistanceToPith` in der Datei enthalten ist.
+
+```{r}
+#| label: proben-auf-kern-pruefen
+
+# Returns one row per valid .pos file for a given site, flagging whether
+# the pith distance marker is present
+check_pith <- function(config) {
+
+  # Find all .pos files for this site
+  all_files <- list.files(
+    path = config$path,
+    recursive = TRUE,
+    pattern = "\\.pos$",
+    full.names = TRUE
+  )
+
+  # Keep only files that pass the existing validity filter
+  valid_files <- filter_valid_pos_files(all_files)
+
+  if (length(valid_files) == 0) {
+    return(NULL)
+  }
+
+  do.call(
+    rbind,
+    lapply(valid_files, function(f) {
+
+      # Read the file as plain text to search for the marker string
+      lines <- readLines(f, warn = FALSE)
+
+      # TRUE if the pith distance marker appears anywhere in the file
+      has_pith <- any(
+        grepl(
+          "DistanceToPith",
+          lines,
+          fixed = TRUE
+        )
+      )
+
+      data.frame(
+        Sample = rename_core(f),
+        Has_pith = has_pith,
+        File = f,
+        stringsAsFactors = FALSE
+      )
+    })
+  )
+}
+```
+
+# Übersicht aller Proben erstellen
+
+Die Ergebnisse aller Standorte werden zu einer gemeinsamen Tabelle zusammengeführt. Die Tabelle enthält den Standort, den Probennamen, die Information zur Kernangabe und den vollständigen Speicherort der `.pos`-Datei.
+
+```{r}
+#| label: pith-uebersicht-erstellen
+
+# Run check_pith() for every configured site and tag each result with
+# the site name
+pith_overview_list <- lapply(
+  names(site_configs),
+  function(site) {
+
+    df <- check_pith(site_configs[[site]])
+
+    if (is.null(df) || nrow(df) == 0) {
+      return(NULL)
+    }
+
+    df$Site <- site
+
+    df
+  }
+)
+
+# Combine all sites into a single table, dropping empty results
+pith_overview <- do.call(
+  rbind,
+  Filter(Negate(is.null), pith_overview_list)
+)
+
+# Stop if nothing was found at all, e.g. wrong paths in site_configs
+if (is.null(pith_overview) || nrow(pith_overview) == 0) {
+  stop(
+    "No valid .pos files found. ",
+    "Please check the site paths in site_configs."
+  )
+}
+
+# Reorder columns for readability
+pith_overview <- pith_overview[, c(
+  "Site",
+  "Sample",
+  "Has_pith",
+  "File"
+)]
+
+# Quick summary counts
+cat("=== SAMPLE OVERVIEW ===\n")
+cat("Inspected .pos files:", nrow(pith_overview), "\n")
+cat("Samples without pith marker:", sum(!pith_overview$Has_pith), "\n")
+cat("Samples with pith marker:", sum(pith_overview$Has_pith), "\n")
+```
+
+# Exporttabellen erstellen
+
+Die Proben werden anhand der Markpunkt-Angabe in zwei getrennte Tabellen aufgeteilt. Beide Tabellen enthalten ausschließlich den vollständigen Speicherort der jeweiligen `.pos`-Datei.
+
+```{r}
+#| label: exporttabellen-erstellen
+
+# Files without a pith marker
+table_without_pith <- data.frame(
+  "File path" = pith_overview$File[!pith_overview$Has_pith],
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+# Files with a pith marker
+table_with_pith <- data.frame(
+  "File path" = pith_overview$File[pith_overview$Has_pith],
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+cat("=== EXPORT TABLES ===\n")
+cat("Rows in sheet Without_pith:", nrow(table_without_pith), "\n")
+cat("Rows in sheet With_pith:", nrow(table_with_pith), "\n")
+```
+
+# Excel-Datei exportieren
+
+Die zwei Tabellen werden in einer gemeinsamen Excel-Datei mit den Tabellenblättern `Without_pith` und `With_pith` gespeichert. Zusätzlich wird die vollständige Übersicht aller Proben (Standort, Probe, Kernangabe, Speicherort) als CSV-Datei abgelegt.
+
+```{r}
+#| label: excel-datei-exportieren
+
+tab_dir <- "D:/Thesis Results structured/Tabellen"
+
+# Create the output folder if it doesn't exist yet
+if (!dir.exists(tab_dir)) {
+  dir.create(
+    tab_dir,
+    recursive = TRUE
+  )
+}
+
+output_file <- file.path(
+  tab_dir,
+  "pith_status_without_with_pith.xlsx"
+)
+
+# Write both tables as separate sheets in one workbook
+openxlsx::write.xlsx(
+  x = list(
+    Without_pith = table_without_pith,
+    With_pith    = table_with_pith
+  ),
+  file = output_file,
+  overwrite = TRUE
+)
+
+# Full overview of all samples (English column headers) as CSV
+pith_overview_export <- pith_overview
+names(pith_overview_export) <- c("Site", "Sample", "Pith marker present", "File path")
+write.csv(pith_overview_export,
+          file.path(tab_dir, "pith_status_overview.csv"),
+          row.names = FALSE)
+
+cat("=== EXCEL EXPORT FINISHED ===\n")
+cat("File saved to:\n")
+cat(output_file, "\n")
+```
+
+# Abschlusskontrolle
+
+Die Anzahl der Proben mit und ohne Kernangabe wird nach Standort ausgegeben.
+
+```{r}
+#| label: abschlusskontrolle
+
+# Cross-tabulation: sample counts per site, split by pith status.
+# factor() with explicit levels makes sure both columns always exist,
+# even if a site has only samples with or only samples without pith marker.
+pith_counts_tab <- table(
+  Site = pith_overview$Site,
+  Pith = factor(pith_overview$Has_pith, levels = c(FALSE, TRUE))
+)
+
+pith_counts <- data.frame(
+  "Site"                      = rownames(pith_counts_tab),
+  "Without pith marker"       = as.integer(pith_counts_tab[, "FALSE"]),
+  "With pith marker"          = as.integer(pith_counts_tab[, "TRUE"]),
+  check.names = FALSE,
+  row.names   = NULL
+)
+
+# Save the table as CSV
+write.csv(pith_counts,
+          file.path(tab_dir, "pith_status_counts_per_site.csv"),
+          row.names = FALSE)
+
+knitr::kable(
+  pith_counts,
+  row.names = FALSE,
+  caption   = "Number of samples with and without pith marker (DistanceToPith) by site.",
+  format    = "latex",
+  booktabs  = TRUE,
+  longtable = FALSE
+)
+```

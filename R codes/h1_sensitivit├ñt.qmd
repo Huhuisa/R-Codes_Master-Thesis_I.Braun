@@ -1,0 +1,1239 @@
+---
+title: "Hypothese 1 - Temperatur-RWI-Beziehungen (2001-2021)"
+author: "Isabel Braun"
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+Dieses Skript testet H1 für den Zeitraum 2001 bis 2021. Die Blocklänge der Jahresblöcke des Bootstraps ist 3 Jahre.
+
+Dieses Dokument greift direkt auf die Ergebnisse der beiden Pipeline-Dokumente "Standortübergreifende Auswertung der Masterchronologien" und "Dendrochronologische Auswertung — Aufbau der Masterchronologien" zurück:
+
+-   die fertigen Masterchronologien aus `masterchronologien_pipeline_112026.qmd`, gespeichert in `results_masterchronologien.rds` (derselbe Ladeweg wie in `masterchronologien_cluster_qualitaet_final_112026.qmd`),
+-   die aufbereiteten Wetterdaten aus `klimadaten_analysen_final_112026.qmd` (`wetter_liste`), dessen Ergebnisse als Datengrundlage für die Klima-Wachstum-Analyse (H1) gedacht sind.
+
+Alle 13 Standorte in beiden Quellen sind bereits einheitlich mit dem gleichen Standortcode (z. B. `EN25021`) benannt.
+
+Am Ende des Dokuments werden die Ergebnisobjekte in eine `.RData`-Datei geschrieben, damit H2 und H3 eigenständig gerendert werden können.
+
+Alle Abbildungen dieses Dokuments werden als PNG (300 dpi) und PDF im Ordner `D:/Thesis Results structured/Abbildungen` gespeichert, die Ergebnistabellen als CSV im Ordner `D:/Thesis Results structured/Tabellen` (Abschnitt "Tabellen speichern"). Alle Dateinamen beginnen mit `H1_`.
+
+## Ausgabeordner und Speicherfunktionen
+
+```{r}
+#| label: ausgabeordner
+
+# Output folders for figures and tables, plus helpers to save figures
+# (base R, lattice or ggplot2 via print()) as PNG (300 dpi) + PDF and
+# data frames as CSV.
+
+fig_dir <- "D:/Thesis Results structured/Abbildungen"
+tab_dir <- "D:/Thesis Results structured/Tabellen"
+for (d in c(fig_dir, tab_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+
+# plot_fun: a function without arguments that draws the plot.
+save_figure <- function(name, plot_fun, width = 7, height = 4.5, dpi = 300) {
+  png_file <- file.path(fig_dir, paste0(name, ".png"))
+  pdf_file <- file.path(fig_dir, paste0(name, ".pdf"))
+
+  png(png_file, width = width, height = height, units = "in", res = dpi)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  pdf(pdf_file, width = width, height = height)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  invisible(c(png_file, pdf_file))
+}
+
+# Writes a data frame to the table folder as H1_<name>.csv
+save_table <- function(df, name) {
+  write.csv(as.data.frame(df),
+            file.path(tab_dir, paste0("H1_", name, ".csv")),
+            row.names = FALSE)
+  invisible(df)
+}
+```
+
+# Datengrundlage
+
+## Rohdaten laden und Wetterliste aufbauen
+
+Zunächst wird die fertige Masterchronologie-Sammlung aus der Pipeline geladen und auf die Standorte beschränkt, für die bereits eine vollständige Masterchronologie vorliegt (`chosen_group` gesetzt). Anschließend werden die monatlichen Wetterdaten aller 13 Standorte eingelesen, mit derselben Hilfsfunktion und denselben Dateipfaden wie in `klimadaten_analysen_final_112026.qmd`, damit `wetter_liste` in beiden Dokumenten identisch aufgebaut ist.
+
+```{r}
+# Loads dplR (chronology objects), dplyr and readr for data wrangling.
+library(dplR)
+library(dplyr)
+library(readr)
+
+# Narrow console width so printed output fits the PDF page
+options(width = 76)
+
+# Path to the .rds file with the finished masterchronologies, produced at
+# the end of masterchronologien_pipeline_112026.qmd (same object used in
+# masterchronologien_cluster_qualitaet_final_112026.qmd).
+results_rds_path <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/results_masterchronologien.rds"
+
+if (!file.exists(results_rds_path)) {
+  stop("Could not find results_masterchronologien.rds. Please run ",
+       "masterchronologien_pipeline_112026.qmd first.")
+}
+
+results <- readRDS(results_rds_path)
+
+# Keeps only sites with a completed masterchronology (chosen_group was set
+# in the pipeline) and extracts the averaged standard chronology used for
+# the RWI-climate correlations below.
+master.list <- lapply(results, function(r) r$final$chron)
+master.list <- Filter(Negate(is.null), master.list)
+
+cat("Sites with a completed masterchronology:", length(master.list),
+    "of", length(results), "\n")
+```
+
+```{r}
+# Reader for semicolon-delimited weather files with decimal commas; adds a
+# Date column derived from year and month. Identical to
+# klimadaten_analysen_final_112026.qmd, whose wetter_liste/weather_all form the data
+# basis for this document.
+read_weather_file <- function(path) {
+  read_delim(
+    file = path,
+    delim = ";",
+    locale = locale(decimal_mark = ",", grouping_mark = "."),
+    col_types = cols(
+      year = col_double(),
+      month = col_double(),
+      tmean = col_double(),
+      precip = col_double()
+    )
+  ) %>%
+    mutate(date = as.Date(sprintf("%d-%02d-01", year, month)))
+}
+
+# Reads all 13 monthly weather files and combines them into a single named
+# list, one entry per site (same paths as in klimadaten_analysen_final_112026.qmd).
+weather_dir <- "D:/Praktikum AWI/crossdating_isa/wetterdaten"
+
+wetter_liste <- list(
+  # 2025 sites
+  EN25021 = read_weather_file(
+    file.path(weather_dir, "EN25021_monthly_all_1880-2022.csv")
+  ),
+  EN25025 = read_weather_file(
+    file.path(weather_dir, "EN25025_monthly_all_1880-2022.csv")
+  ),
+  EN25027 = read_weather_file(
+    file.path(weather_dir, "EN25027_monthly_all_1880-2022.csv")
+  ),
+  EN25040 = read_weather_file(
+    file.path(weather_dir, "EN25040_monthly_all_1880-2022.csv")
+  ),
+  # 2024 sites
+  EN24114 = read_weather_file(
+    file.path(weather_dir, "EN24114_monthly_all.csv")
+  ),
+  EN24124 = read_weather_file(
+    file.path(weather_dir, "EN24124_monthly_all.csv")
+  ),
+  # 2023 sites
+  EN23619 = read_weather_file(
+    file.path(weather_dir, "EN23619_monthly_all.csv")
+  ),
+  EN23614 = read_weather_file(
+    file.path(weather_dir, "EN23614_monthly_all.csv")
+  ),
+  # 2022 sites
+  EN22021 = read_weather_file(
+    file.path(weather_dir, "EN22021_monthly_all.csv")
+  ),
+  EN22033 = read_weather_file(
+    file.path(weather_dir, "EN22033_monthly_all.csv")
+  ),
+  EN22037 = read_weather_file(
+    file.path(weather_dir, "EN22037_monthly_all.csv")
+  ),
+  EN22055 = read_weather_file(
+    file.path(weather_dir, "EN22055_monthly_all.csv")
+  ),
+  EN22063 = read_weather_file(
+    file.path(weather_dir, "EN22063_monthly_all.csv")
+  )
+)
+
+if (length(wetter_liste) != 13) {
+  stop("wetter_liste does not contain exactly 13 sites.")
+}
+
+cat("Stations:", paste(names(wetter_liste), collapse = ", "), "\n")
+```
+
+## Konsistenzprüfung der Eingangsdaten
+
+Da beide Quellen (Masterchronologien und Wetterdaten) bereits denselben Standortcode verwenden, reduziert sich die Konsistenzprüfung auf drei Punkte: Anzahl der Standorte in beiden Objekten, Vorhandensein der benötigten Wetterspalten und exakte Übereinstimmung der 13 Standortnamen.
+
+```{r}
+# Verifies that both data sources contain 13 sites, that every weather table
+# holds the required columns, and that the site codes of master.list and
+# wetter_liste match exactly (no separate mapping table needed anymore,
+# since both objects already use the same EN... site codes).
+
+length(master.list)
+names(master.list)
+
+length(wetter_liste)
+names(wetter_liste)
+
+# Required columns present in every weather table
+vapply(
+  wetter_liste,
+  function(x) all(c("year", "month", "tmean", "precip") %in% names(x)),
+  logical(1)
+)
+
+if (!setequal(names(master.list), names(wetter_liste))) {
+  stop(
+    paste(
+      "RWI and weather sites do not match.",
+      "\nOnly in RWI:",
+      paste(setdiff(names(master.list), names(wetter_liste)), collapse = ", "),
+      "\nOnly in weather:",
+      paste(setdiff(names(wetter_liste), names(master.list)), collapse = ", ")
+    )
+  )
+}
+
+cat("Site mapping check passed:", length(master.list),
+    "RWI sites match", length(wetter_liste), "weather sites.\n")
+```
+
+## Masterdatensatz aufbauen
+
+Aus den Standortinformationen (Standort, Waldtyp), den RWI-Chronologien und den monatlichen Klimadaten wird ein gemeinsamer Standort x Jahr x Monat-Datensatz für 2001-2021 aufgebaut. Da `master.list` und `wetter_liste` bereits identisch benannt sind, können RWI- und Klimadaten direkt über den Standortcode zusammengeführt werden. Oktober bis Dezember werden dabei dem folgenden Jahr zugeordnet (Klima des Vorjahres), Januar bis September stammen aus dem Jahr des Jahrrings.
+
+```{r}
+library(tidyr)
+library(boot)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(ggplot2)
+library(broom)
+
+# Site information (location, forest type), unchanged compared to the
+# not derived from the pipeline.
+site_info_path <- "D:/Thesis Results structured/Tabellen/site_info.csv"
+
+if (!file.exists(site_info_path)) {
+  stop("Could not find site_info.csv at:\n  ", site_info_path,
+       "\nPlease check that the path/folder name is correct on this machine.")
+}
+
+site_info <- read.csv(site_info_path)
+names(site_info) <- gsub("[. ]+", "_", names(site_info))
+names(site_info) <- sub("_+$", "", names(site_info))
+
+# Analysis settings
+start_year <- 2001
+end_year <- 2021
+block_length <- 3
+bootstrap_R <- 2000
+
+years <- start_year:end_year
+months <- 1:12
+
+set.seed(123)
+
+# Full site x year x month grid with forest type
+h1_master <- expand.grid(
+  site = names(master.list),
+  year = years,
+  month = months,
+  stringsAsFactors = FALSE
+)
+
+h1_master <- merge(
+  h1_master,
+  site_info[, c("location", "forest_type")],
+  by.x = "site",
+  by.y = "location",
+  all.x = TRUE
+)
+
+# RWI chronologies stacked into one long table and restricted to 2001-2021
+rwi_all <- do.call(
+  rbind,
+  lapply(names(master.list), function(site) {
+    x <- master.list[[site]]
+    data.frame(
+      site = site,
+      year = as.numeric(rownames(x)),
+      RWI = as.numeric(x$std),
+      row.names = NULL
+    )
+  })
+)
+
+rwi_all <- rwi_all %>%
+  filter(year >= start_year & year <= end_year)
+
+h1_master <- merge(
+  h1_master,
+  rwi_all,
+  by = c("site", "year"),
+  all.x = TRUE
+)
+
+# Climate series stacked into one long table and restricted to 2001-2021
+weather_all <- do.call(
+  rbind,
+  lapply(names(wetter_liste), function(site) {
+    x <- wetter_liste[[site]]
+    data.frame(
+      site = site,
+      year = x$year,
+      month = x$month,
+      tmean = x$tmean,
+      precip = x$precip
+    )
+  })
+)
+
+# Calendar-year climate from 2000 on, used by H2 (needs autumn 2000)
+climate_h2 <- weather_all %>%
+  filter(year >= start_year - 1 & year <= end_year)
+
+# H1: Oct-Dec are previous-year climate, so they are assigned to the
+# following growth year before joining with RWI
+weather_all <- weather_all %>%
+  mutate(year = ifelse(month >= 10, year + 1, year)) %>%
+  filter(year >= start_year & year <= end_year)
+
+h1_master <- merge(
+  h1_master,
+  weather_all,
+  by = c("site", "year", "month"),
+  all.x = TRUE
+)
+
+# Quality checks
+cat("=== QUALITY CHECKS ===\n")
+cat("Dimensions:", dim(h1_master), "\n")
+cat("Year range:", range(h1_master$year, na.rm = TRUE), "\n")
+cat("Unique sites:", length(unique(h1_master$site)), "\n")
+cat("Missing RWI:", sum(is.na(h1_master$RWI)), "\n")
+cat("Missing tmean:", sum(is.na(h1_master$tmean)), "\n")
+cat("Missing precip:", sum(is.na(h1_master$precip)), "\n")
+
+if (min(h1_master$year, na.rm = TRUE) < start_year ||
+    max(h1_master$year, na.rm = TRUE) > end_year) {
+  stop("ERROR: Year range is not 2001-2021. Check the data filters.")
+}
+```
+
+# Korrelationsanalyse
+
+## Pearson-Korrelationen je Standort und Monat
+
+Für jeden Standort und jeden Monat wird die Pearson-Korrelation zwischen dem Ringbreitenindex (RWI) und den beiden Klimavariablen (mittlere Temperatur, Niederschlagssumme) berechnet, insgesamt 13 Standorte x 12 Monate x 2 Variablen. Die Ergebnisse werden in ein langes Format überführt. Für jede Kombination aus Standort, Monat und Klimavariable werden die Pearson-Korrelation (r), der zugehörige p-Wert (p_pearson) sowie die Stichprobengröße (n) gespeichert. Anschließend werden die p-Werte mittels Benjamini–Hochberg-Verfahren für multiples Testen korrigiert (p_fdr).
+
+```{r}
+# 2.1 Pearson correlations per site and month
+# One row per site x month x climate variable
+cor_results <- h1_master %>%
+  group_by(site, forest_type, month) %>%
+  summarise(
+    r_tmean = cor(RWI, tmean, method = "pearson", use = "complete.obs"),
+    p_tmean = cor.test(RWI, tmean, method = "pearson")$p.value,
+    n_tmean = sum(complete.cases(RWI, tmean)),
+    r_precip = cor(RWI, precip, method = "pearson", use = "complete.obs"),
+    p_precip = cor.test(RWI, precip, method = "pearson")$p.value,
+    n_precip = sum(complete.cases(RWI, precip)),
+    .groups = "drop"
+  )
+
+cor_results <- bind_rows(
+  cor_results %>%
+    transmute(
+      site,
+      forest_type,
+      variable = "tmean",
+      month,
+      r = r_tmean,
+      p_pearson = p_tmean,
+      n = n_tmean
+    ),
+  cor_results %>%
+    transmute(
+      site,
+      forest_type,
+      variable = "precip",
+      month,
+      r = r_precip,
+      p_pearson = p_precip,
+      n = n_precip
+    )
+) %>%
+  mutate(month_name = month.name[month]) %>%
+  select(
+    site,
+    forest_type,
+    variable,
+    month,
+    month_name,
+    r,
+    p_pearson,
+    n
+  )
+
+# Quality checks
+dim(cor_results)
+table(cor_results$variable, cor_results$forest_type)
+table(cor_results$site)
+table(cor_results$variable, cor_results$n)
+
+# Nominally significant correlations (for control)
+cor_results %>%
+  filter(p_pearson < 0.05) %>%
+  arrange(variable, month, site)
+```
+
+## Block-Bootstrap
+
+Rechenintensiver Schritt: 312 Kombinationen (Standort x Monat x Klimavariable) mit je 2.000 Replikationen. Statt der einfachen Pearson-Korrelation wird hier ein Moving-Block-Bootstrap (Blocklänge 3 Jahre) verwendet, um die Autokorrelation der Jahreswerte bei der Unsicherheitsschätzung zu berücksichtigen. Für jede Kombination werden die beobachtete Korrelation, ein Perzentil-Konfidenzintervall und die Stichprobengröße zurückgegeben. Die Bootstrap-Verteilung dient ausschließlich der Unsicherheitsabschätzung; es werden keine Bootstrap-basierten p-Werte berechnet oder für Signifikanztests verwendet.
+
+```{r}
+# 2.2 Block bootstrap for confidence intervals
+# Bootstrap statistic
+cor_fun <- function(data, indices) {
+  d <- data[indices, ]
+  cor(d$RWI, d$weather, use = "complete.obs", method = "pearson")
+}
+
+# Bootstrap for a single site x month x variable combination
+# (CIs only, no bootstrap p-value)
+bootstrap_one <- function(dat, site_name, forest, variable_name, month_number) {
+  dat <- dat %>%
+    filter(!is.na(RWI), !is.na(weather)) %>%
+    arrange(year)
+  
+  # At least 10 complete years required
+  if (nrow(dat) < 10) {
+    return(NULL)
+  }
+  
+  r_obs <- cor(dat$RWI, dat$weather, method = "pearson")
+  
+  boot_test <- tsboot(
+    tseries = dat[, c("RWI", "weather")],
+    statistic = cor_fun,
+    R = bootstrap_R,
+    l = block_length,
+    sim = "fixed"
+  )
+  
+  # Percentile CI; NA if the bootstrap distribution is degenerate
+  ci_bounds <- tryCatch(
+    {
+      ci <- boot.ci(boot_test, type = "perc")
+      c(ci$percent[4], ci$percent[5])
+    },
+    error = function(e) c(NA_real_, NA_real_)
+  )
+  
+  data.frame(
+    site = site_name,
+    forest_type = forest,
+    variable = variable_name,
+    month = month_number,
+    month_name = month.name[month_number],
+    r = r_obs,
+    ci_lower = ci_bounds[1],
+    ci_upper = ci_bounds[2],
+    n = nrow(dat),
+    block_length = block_length
+  )
+}
+
+# Loop over all site x month x variable combinations
+results_list <- list()
+counter <- 1
+
+for (site_name in unique(h1_master$site)) {
+  for (month_number in 1:12) {
+    for (variable_name in c("tmean", "precip")) {
+      dat <- h1_master %>%
+        filter(site == site_name, month == month_number) %>%
+        select(year, RWI, all_of(variable_name)) %>%
+        rename(weather = all_of(variable_name))
+      
+      forest <- unique(h1_master$forest_type[h1_master$site == site_name])
+      
+      results_list[[counter]] <- bootstrap_one(
+        dat = dat,
+        site_name = site_name,
+        forest = forest,
+        variable_name = variable_name,
+        month_number = month_number
+      )
+      counter <- counter + 1
+    }
+  }
+}
+
+h1_bootstrap_results <- bind_rows(results_list)
+
+# Quality checks
+dim(h1_bootstrap_results)
+table(h1_bootstrap_results$variable, h1_bootstrap_results$forest_type)
+table(h1_bootstrap_results$variable, h1_bootstrap_results$n)
+range(h1_bootstrap_results$n)
+head(h1_bootstrap_results, 20)
+```
+
+## FDR-Korrektur und Monatsübersicht
+
+Da über alle 312 Pearson-Tests hinweg multiple Vergleiche angestellt werden, wird einmalig eine Benjamini–Hochberg-FDR-Korrektur auf die Pearson-p-Werte (p_pearson) angewendet. Anschließend werden die nach Korrektur weiterhin signifikanten Zusammenhänge aufgelistet und die mittleren Korrelationen je Klimavariable, Waldtyp und Monat zusammengefasst und abgebildet.
+
+```{r}
+#| fig-cap: "Mean monthly Pearson correlations between RWI and climate variables by forest type (all sites, 2001-2021)."
+# 2.3 FDR correction and merge with bootstrap CIs
+# Central results table: h1_bootstrap_p
+h1_bootstrap_p <- cor_results %>%
+  mutate(
+    p_fdr = p.adjust(p_pearson, method = "BH")
+  ) %>%
+  left_join(
+    h1_bootstrap_results %>%
+      select(
+        site,
+        forest_type,
+        variable,
+        month,
+        ci_lower,
+        ci_upper,
+        block_length
+      ),
+    by = c("site", "forest_type", "variable", "month")
+  ) %>%
+  mutate(
+    significant_nominal = p_pearson < 0.05,
+    significant_fdr = p_fdr < 0.05,
+    ci_excludes_zero = case_when(
+      is.na(ci_lower) | is.na(ci_upper) ~ NA,
+      ci_lower > 0 | ci_upper < 0 ~ TRUE,
+      TRUE ~ FALSE
+    )
+  )
+
+# Strongest results overall (by FDR)
+h1_bootstrap_p %>%
+  arrange(p_fdr) %>%
+  select(
+    site,
+    forest_type,
+    variable,
+    month,
+    month_name,
+    r,
+    p_pearson,
+    p_fdr,
+    ci_lower,
+    ci_upper,
+    n
+  ) %>%
+  head(20)
+
+# FDR-significant relationships
+h1_bootstrap_p %>%
+  filter(significant_fdr) %>%
+  arrange(variable, month, site)
+
+# Number of significant tests per variable and forest type
+h1_bootstrap_p %>%
+  filter(significant_fdr) %>%
+  count(variable, forest_type)
+
+# Monthly summary per variable and forest type
+season_summary <- h1_bootstrap_p %>%
+  group_by(variable, forest_type, month, month_name) %>%
+  summarise(
+    mean_r = mean(r, na.rm = TRUE),
+    median_r = median(r, na.rm = TRUE),
+    n_significant = sum(significant_fdr, na.rm = TRUE),
+    n_tests = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(variable, forest_type, month)
+
+season_summary
+
+# Figure: mean monthly correlations
+p_month_means <- ggplot(
+  season_summary,
+  aes(x = month, y = mean_r, group = forest_type, linetype = forest_type)
+) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  facet_wrap(~ variable,
+             labeller = as_labeller(c(tmean = "Temperature", precip = "Precipitation"))) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(
+    x = "Month",
+    y = "Mean Pearson correlation (r)",
+    linetype = "Forest type"
+  ) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_month_means
+
+save_figure("H1_mean_monthly_correlations_by_forest_type",
+            function() print(p_month_means), width = 8, height = 4.5)
+```
+
+# Hypothese 1: Temperatur
+
+## Temperaturdatensatz und deskriptive Übersicht
+
+Aus den Bootstrap-Ergebnissen wird der Temperatur-Teildatensatz extrahiert, die mittleren und medianen Korrelationen je Waldtyp und Monat zusammengefasst und die Differenz Tundra minus Boreal tabelliert.
+
+```{r}
+# 3.1 Temperature data set and descriptive overview
+h1_tmean <- h1_bootstrap_p %>%
+  filter(variable == "tmean") %>%
+  select(
+    site,
+    forest_type,
+    month,
+    month_name,
+    r,
+    p_pearson,
+    p_fdr,
+    ci_lower,
+    ci_upper,
+    n
+  )
+
+dim(h1_tmean)
+table(h1_tmean$forest_type)
+###########################################################################
+h1_monthly_summary <- h1_tmean %>%
+  group_by(forest_type, month, month_name) %>%
+  summarise(
+    mean_r = mean(r, na.rm = TRUE),
+    median_r = median(r, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(month, forest_type)
+
+h1_monthly_summary
+
+# Difference between forest types per month
+h1_difference <- h1_monthly_summary %>%
+  select(forest_type, month, month_name, mean_r) %>%
+  pivot_wider(names_from = forest_type, values_from = mean_r) %>%
+  mutate(difference_Tundra_minus_Boreal = Tundra - Boreal) %>%
+  arrange(month)
+
+h1_difference
+##########################################################################
+```
+
+## Mixed-Effects-Modell (Fisher-z)
+
+Die Fisher-z-transformierten Temperatur-RWI-Korrelationen werden in einem gemischten Modell mit Waldtyp, Monat und deren Interaktion als feste Effekte sowie Standort als zufälligem Intercept modelliert. Berichtet werden die Typ-III-ANOVA sowie die geschätzten Randmittel auf der z- und der r-Skala.
+
+```{r}
+# 3.2 Mixed-effects model (Fisher z)
+options(contrasts = c("contr.sum", "contr.poly"))
+
+h1_model_data <- h1_tmean %>%
+  transmute(
+    site = factor(site),
+    forest_type = factor(forest_type),
+    month_num = as.integer(as.character(month)),
+    r = r,
+    n = n
+  ) %>%
+  mutate(
+    month = factor(month_num, levels = 1:12, labels = month.name),
+    z = atanh(r)
+  ) %>%
+  filter(!is.na(r), is.finite(z))
+
+# Quality checks
+str(h1_model_data)
+table(h1_model_data$forest_type)
+table(h1_model_data$month)
+summary(h1_model_data$r)
+summary(h1_model_data$z)
+
+# Monthly model
+h1_model <- lmer(
+  z ~ forest_type * month + (1 | site),
+  data = h1_model_data,
+  REML = TRUE
+)
+
+summary(h1_model)
+anova(h1_model, type = 3, ddf = "Satterthwaite")
+
+###########################################################################
+# Overall forest-type difference
+h1_emm_forest <- emmeans(h1_model, ~ forest_type)
+summary(h1_emm_forest, infer = c(TRUE, TRUE))
+pairs(h1_emm_forest)
+
+# Marginal means back-transformed to the r scale
+h1_emm_forest_r <- summary(h1_emm_forest, infer = c(TRUE, TRUE)) %>%
+  as.data.frame() %>%
+  mutate(
+    r_estimate = tanh(emmean),
+    r_ci_lower = tanh(lower.CL),
+    r_ci_upper = tanh(upper.CL)
+  )
+
+h1_emm_forest_r
+
+# Forest-type contrasts per month; interpret if the interaction is significant
+h1_emm_month <- emmeans(
+  h1_model,
+  pairwise ~ forest_type | month,
+  adjust = "holm"
+)
+
+h1_emm_month
+################################################################################
+```
+
+```{r}
+# Explicit comparison against Juday & Alix (2012), who report a
+# consistently NEGATIVE July temperature-RWI correlation for boreal
+# floodplain white spruce in Interior Alaska. This checks whether the
+# July forest-type-specific correlation in the present dataset matches
+# that expected sign.
+july_check <- h1_model_data %>%
+  filter(month_num == 7) %>%
+  group_by(forest_type) %>%
+  summarise(mean_r = mean(r, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    matches_juday_boreal_negative = ifelse(
+      forest_type == "Boreal", mean_r < 0, NA
+    )
+  )
+
+july_check
+```
+
+Die Interaktion zwischen Waldtyp und Monat wurde explizit geprüft, weil Juday et al. (2015) für Weißfichten-Auwaldstandorte im Interior Alaska räumlich kohärente, aber gegenläufige Temperatursensitivitäten zwischen borealen und tundranahen Beständen beschrieben haben: Boreale Bestände reagieren dort überwiegend negativ auf sommerliche Temperaturen (trockenstressbedingt, insbesondere im Juli; Juday & Alix, 2012), während klimatisch marginalere Standorte eine positive Temperatursensitivität aufweisen (temperaturlimitiertes Wachstum). Ein Modell mit einem einzigen, über alle Standorte gemittelten Temperatureffekt hätte diese gegensätzlichen Muster möglicherweise verdeckt, da sie sich im Mittel gegenseitig aufheben können.
+
+## Sommeranalyse (Juni bis August)
+
+Die Fisher-z-Korrelationen von Juni, Juli und August werden je Standort gemittelt und der Waldtyp-Unterschied in einem linearen Modell getestet, mit Randmitteln auf der z- und der r-Skala.
+
+```{r}
+h1_summer <- h1_model_data %>%
+  filter(month_num %in% c(6, 7, 8)) %>%
+  group_by(site, forest_type) %>%
+  summarise(
+    z_summer = mean(z, na.rm = TRUE),
+    n_months = sum(!is.na(z)),
+    .groups = "drop"
+  ) %>%
+  filter(n_months > 0)
+
+h1_summer
+table(h1_summer$forest_type)
+
+h1_summer_model <- lm(z_summer ~ forest_type, data = h1_summer)
+summary(h1_summer_model)
+anova(h1_summer_model)
+
+h1_summer_emm <- emmeans(h1_summer_model, ~ forest_type)
+summary(h1_summer_emm, infer = c(TRUE, TRUE))
+pairs(h1_summer_emm)
+
+# Marginal means back-transformed to the r scale
+h1_summer_emm_r <- summary(h1_summer_emm, infer = c(TRUE, TRUE)) %>%
+  as.data.frame() %>%
+  mutate(
+    r_estimate = tanh(emmean),
+    r_ci_lower = tanh(lower.CL),
+    r_ci_upper = tanh(upper.CL)
+  )
+
+h1_summer_emm_r
+```
+
+```{r}
+#| label: h1-juday-lag-vergleich
+# Tests the SAME relationship Juday & Alix (2012) report for boreal
+# floodplain white spruce: July temperature of the PRIOR year (t-1) and
+# second-prior year (t-2), not the current year, as predictors of ring
+# width. This complements (does not replace) the lag-0 monthly analysis
+# above, which tests a conceptually different (concurrent-year)
+# relationship.
+
+# July temperature pulled from the full (unrestricted) weather series,
+# not weather_all, so that lag computation doesn't lose edge years at
+# the start of the 2001-2021 window due to the existing year filter.
+july_tmean_full <- do.call(
+  rbind,
+  lapply(names(wetter_liste), function(site) {
+    x <- wetter_liste[[site]]
+    data.frame(site = site, year = x$year, month = x$month, tmean = x$tmean)
+  })
+) %>%
+  filter(month == 7) %>%
+  select(site, year, july_tmean = tmean)
+
+# Attach July(t-1) and July(t-2) to each site-year's RWI by shifting the
+# July temperature series forward by 1 and 2 years respectively, so it
+# aligns with the ring-width year it is hypothesized to affect.
+h1_lagged <- h1_master %>%
+  distinct(site, year, forest_type, RWI) %>%
+  left_join(
+    july_tmean_full %>% mutate(year = year + 1) %>% rename(july_lag1 = july_tmean),
+    by = c("site", "year")
+  ) %>%
+  left_join(
+    july_tmean_full %>% mutate(year = year + 2) %>% rename(july_lag2 = july_tmean),
+    by = c("site", "year")
+  ) %>%
+  filter(!is.na(RWI))
+
+cat("Years with complete lag data (lag1):",
+    sum(!is.na(h1_lagged$july_lag1)), "of", nrow(h1_lagged), "\n")
+cat("Years with complete lag data (lag2):",
+    sum(!is.na(h1_lagged$july_lag2)), "of", nrow(h1_lagged), "\n")
+
+# Per-site Pearson correlations between RWI and July(t-1)/July(t-2).
+july_lagged_cor <- h1_lagged %>%
+  group_by(site, forest_type) %>%
+  summarise(
+    r_lag1 = cor(RWI, july_lag1, use = "complete.obs"),
+    r_lag2 = cor(RWI, july_lag2, use = "complete.obs"),
+    n_lag1 = sum(complete.cases(RWI, july_lag1)),
+    n_lag2 = sum(complete.cases(RWI, july_lag2)),
+    .groups = "drop"
+  ) %>%
+  mutate(z_lag1 = atanh(r_lag1), z_lag2 = atanh(r_lag2))
+
+july_lagged_cor
+
+# Forest-type comparison, July(t-1)
+lag1_model <- lm(z_lag1 ~ forest_type, data = july_lagged_cor)
+summary(lag1_model)
+emmeans(lag1_model, ~ forest_type) %>% summary(infer = c(TRUE, TRUE))
+
+# Forest-type comparison, July(t-2)
+lag2_model <- lm(z_lag2 ~ forest_type, data = july_lagged_cor)
+summary(lag2_model)
+emmeans(lag2_model, ~ forest_type) %>% summary(infer = c(TRUE, TRUE))
+
+# Direct sign check against Juday & Alix (2012): do boreal sites show a
+# negative correlation with July(t-1)/July(t-2) temperature, as their
+# study reports?
+july_lagged_cor %>%
+  group_by(forest_type) %>%
+  summarise(
+    mean_r_lag1 = round(mean(r_lag1), 3),
+    mean_r_lag2 = round(mean(r_lag2), 3),
+    matches_juday_negative_lag1 = ifelse(first(forest_type) == "Boreal", mean_r_lag1 < 0, NA),
+    matches_juday_negative_lag2 = ifelse(first(forest_type) == "Boreal", mean_r_lag2 < 0, NA)
+  )
+```
+
+Die Analyse der Julitemperatur wird für das Vorjahr (t-1) und das Vorvorjahr (t-2) durchgeführt, entsprechend der in der Referenzstudie verwendeten Zeitverzögerung.
+
+# Robustheitscheck
+
+Da in der standardisierten, nicht vorgeweißten Chronologie autokorrelative Effekte des Wachstums aus dem Vorjahr erhalten bleiben (Fritts 1976; Cook & Kairiukstis 1990), können diese ein zeitgleiches oder zeitlich verzögertes Klimasignal überlagern beziehungsweise verzerren. Um zu prüfen, ob die Ergebnisse vom Chronologietyp abhängen, wurde die Lag-Analyse zusätzlich anhand der vorgeweißten Residualchronologie durchgeführt. In dieser Chronologie wird die Autokorrelation rechnerisch entfernt.
+
+```{r}
+#| label: h1-std-vs-res-robustheitscheck
+# Robustness check: repeats the exact same July(t-1)/July(t-2) forest-
+# type comparison from above, but using the prewhitened RESIDUAL
+# chronology (res) instead of the STANDARD chronology (std). The std
+# chronology retains year-to-year autocorrelation (prior growth
+# influencing current growth), which can blur a same-year/lagged
+# climate signal. If results stay stable across std and res, the
+# std-vs-res choice can be ruled out as an explanation for the
+# discrepancy with Juday & Alix (2012).
+
+# Rebuild the RWI table using $res instead of $std; everything else
+# (site, year, forest_type grid) is identical to h1_master.
+rwi_all_res <- do.call(
+  rbind,
+  lapply(names(master.list), function(site) {
+    x <- master.list[[site]]
+    data.frame(
+      site = site,
+      year = as.numeric(rownames(x)),
+      RWI_res = as.numeric(x$res),
+      row.names = NULL
+    )
+  })
+) %>%
+  filter(year >= start_year & year <= end_year)
+
+h1_master_res <- h1_master %>%
+  distinct(site, year, forest_type) %>%
+  left_join(rwi_all_res, by = c("site", "year"))
+
+# Same lag construction as before, just on the residual chronology.
+h1_lagged_res <- h1_master_res %>%
+  filter(!is.na(RWI_res)) %>%
+  left_join(
+    july_tmean_full %>% mutate(year = year + 1) %>% rename(july_lag1 = july_tmean),
+    by = c("site", "year")
+  ) %>%
+  left_join(
+    july_tmean_full %>% mutate(year = year + 2) %>% rename(july_lag2 = july_tmean),
+    by = c("site", "year")
+  )
+
+july_lagged_cor_res <- h1_lagged_res %>%
+  group_by(site, forest_type) %>%
+  summarise(
+    r_lag1 = cor(RWI_res, july_lag1, use = "complete.obs"),
+    r_lag2 = cor(RWI_res, july_lag2, use = "complete.obs"),
+    .groups = "drop"
+  ) %>%
+  mutate(z_lag1 = atanh(r_lag1), z_lag2 = atanh(r_lag2))
+
+july_lagged_cor_res
+
+# Forest-type comparison, July(t-1), residual chronology
+summary(lm(z_lag1 ~ forest_type, data = july_lagged_cor_res))
+
+# Forest-type comparison, July(t-2), residual chronology
+summary(lm(z_lag2 ~ forest_type, data = july_lagged_cor_res))
+
+# Side-by-side comparison: std vs. res, mean r per forest type
+comparison_std_res <- bind_rows(
+  july_lagged_cor %>% mutate(chronology = "std"),
+  july_lagged_cor_res %>% mutate(chronology = "res")
+) %>%
+  group_by(chronology, forest_type) %>%
+  summarise(
+    mean_r_lag1 = round(mean(r_lag1), 3),
+    mean_r_lag2 = round(mean(r_lag2), 3),
+    .groups = "drop"
+  )
+
+comparison_std_res
+```
+
+## Standortklassifikation EN23619
+
+EN23619 ist als borealer Standort klassifiziert. Eine frühere Zuordnung zur Tundra wurde anhand der Standortbeschreibung sowie der Köppen-Geiger- und der Nowacki-Klassifizierung korrigiert.
+
+## Abbildung Temperatur
+
+Die standortweisen Korrelationen werden je Waldtyp und Monat gemittelt, mit 95 %-Konfidenzintervallen versehen und als Übersichtsabbildung dargestellt.
+
+```{r}
+h1_plot_data <- h1_model_data %>%
+  group_by(forest_type, month_num, month) %>%
+  summarise(
+    mean_r = mean(r, na.rm = TRUE),
+    sd_r = sd(r, na.rm = TRUE),
+    n_sites = sum(!is.na(r)),
+    se_r = sd_r / sqrt(n_sites),
+    ci_lower = mean_r - qt(0.975, df = n_sites - 1) * se_r,
+    ci_upper = mean_r + qt(0.975, df = n_sites - 1) * se_r,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    # Oktober-Dezember (Vorjahr) an den Anfang, Januar-September danach
+    x_pos = if_else(month_num >= 10, month_num - 9, month_num + 3)
+  )
+
+x_labels <- c("Oct", "Nov", "Dec", month.abb[1:9])
+
+h1_plot_data
+```
+
+```{r}
+#| fig-cap: "Mean monthly temperature-RWI correlations with 95% confidence intervals, by forest type."
+# Point fill by forest type (Tundra = yellow triangles, Boreal = orange circles);
+# lines and error bars stay black
+forest_colours <- c(Tundra = "#FFE600", Boreal = "#D95F02")
+
+# Check: raw and Holm-adjusted (across the 12 months) p-values of the
+# monthly contrasts from the mixed model. The monthly contrasts reported in the
+# Results (March, June, November) are raw p-values, not corrected across months.
+contrast_check <- as.data.frame(h1_emm_month$contrasts) %>%
+  mutate(
+    month_num = match(as.character(month), month.name),
+    p_raw = p.value,
+    p_holm_across_months = p.adjust(p.value, method = "holm")
+  ) %>%
+  select(month_num, month, estimate, p_raw, p_holm_across_months)
+print(contrast_check)
+
+h1_temp_plot <- ggplot(
+  h1_plot_data,
+  aes(x = x_pos, y = mean_r, group = forest_type, linetype = forest_type)
+) +
+  geom_hline(yintercept = 0, linewidth = 0.5, linetype = "dashed", colour = "grey40") +
+  # Trennlinie zwischen Vorjahr (Okt-Dez) und Wachstumsjahr (Jan-Sep)
+  geom_vline(xintercept = 3.5, linewidth = 0.4, linetype = "dotted", colour = "grey40") +
+  geom_line(linewidth = 0.9, colour = "black") +
+  geom_point(aes(fill = forest_type, shape = forest_type),
+             size = 3, colour = "black") +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.15, colour = "black") +
+  annotate("text", x = 2, y = Inf, label = "Previous year",
+           vjust = 1.5, size = 3.5, colour = "grey30") +
+  annotate("text", x = 7.5, y = Inf, label = "Year of growth",
+           vjust = 1.5, size = 3.5, colour = "grey30") +
+  scale_x_continuous(breaks = 1:12, labels = x_labels) +
+  scale_fill_manual(values = forest_colours) +
+  scale_shape_manual(values = c(Boreal = 21, Tundra = 24)) +
+  labs(
+    x = "Month",
+    y = "Mean temperature-RWI correlation (r)",
+    linetype = "Forest type",
+    fill = "Forest type",
+    shape = "Forest type"
+  ) +
+  theme_classic(base_size = 12)
+
+h1_temp_plot
+
+# Save the figure (PNG 300 dpi + PDF) in the figure folder
+save_figure("H1_monthly_temperature_RWI_correlations_2001_2021",
+            function() print(h1_temp_plot), width = 8, height = 5)
+```
+
+## Modelldiagnostik
+
+Residuen- und QQ-Plots für das monatliche Mixed-Effects-Modell sowie das Sommermodell.
+
+```{r}
+#| fig-cap: "Residual diagnostics for the monthly mixed-effects model (residuals vs. fitted values)."
+p_resid_mixed <- plot(h1_model)
+p_resid_mixed
+
+save_figure("H1_diagnostics_mixed_model_residuals", function() print(p_resid_mixed))
+```
+
+```{r}
+#| fig-cap: "Normal Q-Q plot of the residuals of the monthly mixed-effects model."
+plot_qq_mixed <- function() {
+  qqnorm(resid(h1_model), main = "Normal Q-Q plot - mixed-effects model")
+  qqline(resid(h1_model))
+}
+plot_qq_mixed()
+
+save_figure("H1_diagnostics_mixed_model_qq", plot_qq_mixed)
+```
+
+```{r}
+#| fig-cap: "Residual diagnostics for the summer model (four standard diagnostic plots)."
+plot_summer_diag <- function() {
+  par(mfrow = c(2, 2))
+  plot(h1_summer_model)
+  par(mfrow = c(1, 1))
+}
+plot_summer_diag()
+
+save_figure("H1_diagnostics_summer_model_4panel", plot_summer_diag, width = 8, height = 8)
+```
+
+```{r}
+#| fig-cap: "Normal Q-Q plot of the residuals of the summer model."
+plot_qq_summer <- function() {
+  qqnorm(resid(h1_summer_model), main = "Normal Q-Q plot - summer model")
+  qqline(resid(h1_summer_model))
+}
+plot_qq_summer()
+
+save_figure("H1_diagnostics_summer_model_qq", plot_qq_summer)
+```
+
+## Sensitivitätsanalyse
+
+Um den Einfluss einzelner Standorte auf den Waldtyp-Effekt zu prüfen, wird das Sommermodell jeweils ohne einen der Standorte EN25021, EN24114 und EN24124 neu gerechnet.
+
+```{r}
+influential_sites <- c("EN25021", "EN24114", "EN24124")
+
+summer_sensitivity <- lapply(
+  influential_sites,
+  function(site_to_remove) {
+    dat_temp <- h1_summer %>%
+      filter(site != site_to_remove)
+
+    mod_temp <- lm(z_summer ~ forest_type, data = dat_temp)
+
+    broom::tidy(mod_temp) %>%
+      filter(term == "forest_type1") %>%
+      transmute(
+        removed_site = site_to_remove,
+        estimate = estimate,
+        std_error = std.error,
+        statistic = statistic,
+        p_value = p.value
+      )
+  }
+) %>%
+  bind_rows()
+
+summer_sensitivity
+```
+
+## Tabellen speichern
+
+Alle Ergebnistabellen dieses Dokuments werden als CSV im Ordner `D:/Thesis Results structured/Tabellen` abgelegt (Dateinamen mit Prefix `H1_`). Die Tabellen der Mixed-Effects-Modelle, der Randmittel (emmeans) und der Lag-Modelle werden dafür aus den bereits berechneten Modellobjekten bzw. durch erneutes Anpassen derselben Modelle gewonnen.
+
+```{r}
+#| label: tabellen-speichern
+
+# Correlation, bootstrap and summary tables
+save_table(cor_results,          "pearson_correlations_site_month")
+save_table(h1_bootstrap_results, "block_bootstrap_ci")
+save_table(h1_bootstrap_p,       "correlations_fdr_bootstrap_ci")
+save_table(season_summary,       "monthly_summary_by_variable_forest_type")
+save_table(h1_monthly_summary,   "temperature_monthly_summary")
+save_table(h1_difference,        "temperature_difference_tundra_minus_boreal")
+save_table(h1_plot_data,         "temperature_plot_data_ci")
+save_table(july_check,           "july_check_juday_alix")
+
+# Monthly mixed-effects model: type III ANOVA, marginal means, contrasts
+h1_anova_tab <- as.data.frame(anova(h1_model, type = 3, ddf = "Satterthwaite"))
+h1_anova_tab <- cbind(Term = rownames(h1_anova_tab), h1_anova_tab)
+save_table(h1_anova_tab,                              "mixed_model_anova_type3")
+save_table(h1_emm_forest_r,                           "mixed_model_emm_forest_type")
+save_table(as.data.frame(pairs(h1_emm_forest)),       "mixed_model_forest_type_contrast")
+save_table(as.data.frame(h1_emm_month$contrasts),     "mixed_model_forest_type_contrasts_by_month")
+
+# Summer analysis (June-August)
+save_table(h1_summer,                                 "summer_site_means")
+save_table(broom::tidy(h1_summer_model),              "summer_model_coefficients")
+save_table(h1_summer_emm_r,                           "summer_emm_forest_type")
+save_table(as.data.frame(pairs(h1_summer_emm)),       "summer_forest_type_contrast")
+save_table(summer_sensitivity,                        "summer_sensitivity_leave_one_out")
+
+# July(t-1)/July(t-2) analysis, standard (std) and residual (res) chronology
+save_table(july_lagged_cor,     "july_lagged_correlations_std")
+save_table(july_lagged_cor_res, "july_lagged_correlations_res")
+save_table(comparison_std_res,  "std_vs_res_mean_correlations")
+
+lag_coef <- list()
+lag_emm  <- list()
+for (chron in c("std", "res")) {
+  dat <- if (chron == "std") july_lagged_cor else july_lagged_cor_res
+  for (lg in c("lag1", "lag2")) {
+    m   <- lm(reformulate("forest_type", response = paste0("z_", lg)), data = dat)
+    key <- paste(chron, lg)
+
+    lag_coef[[key]] <- data.frame(chronology = chron, lag = lg, broom::tidy(m))
+
+    emm <- as.data.frame(summary(emmeans(m, ~ forest_type), infer = c(TRUE, TRUE)))
+    lag_emm[[key]] <- data.frame(
+      chronology = chron, lag = lg, emm,
+      r_estimate = tanh(emm$emmean),
+      r_ci_lower = tanh(emm$lower.CL),
+      r_ci_upper = tanh(emm$upper.CL)
+    )
+  }
+}
+save_table(bind_rows(lag_coef), "july_lag_forest_type_model_coefficients")
+save_table(bind_rows(lag_emm),  "july_lag_forest_type_emm")
+```
+
+# Abschluss
+
+## Endkontrolle
+
+```{r}
+# Expected: 2001 2021
+range(h1_master$year)
+
+# Expected: 312 rows, 10 columns
+dim(h1_bootstrap_results)
+
+# Expected: tmean 156 tests at n = 21; precip 108 at n = 21 and 48 at n = 16
+table(h1_bootstrap_results$variable, h1_bootstrap_results$n)
+
+# Expected: 16 21
+range(h1_bootstrap_results$n)
+```
+
+## Ergebnisse für H2 und H3 speichern
+
+Die Objekte, die das H2-Dokument benötigt, werden in eine RData-Datei geschrieben, damit H2 unabhängig von dieser Sitzung gerendert werden kann.
+
+```{r}
+# 5.2 Save results for H2 and H3
+save(
+  h1_master,
+  h1_bootstrap_results,
+  h1_bootstrap_p,
+  climate_h2,
+  site_info,
+  file = "D:/Thesis Results structured/statistische Verfahren/H1_results_for_H2.RData"
+)
+
+cat("Saved H1 results to H1_results_for_H2.RData\n")
+
+save(
+  master.list,
+  wetter_liste,
+  site_info,
+  file = "D:/Thesis Results structured/statistische Verfahren/h3_prerequisites.RData"
+)
+
+cat("Saved H1 results to h3_prerequisites.RData\n")
+```
+
+# Sensitivitätsanalysen
+
+Das monatliche Mixed-Effects-Modell wird ohne die reinen Schwarzfichten-Standorte, ohne die nassen Standorte und mit der früheren Zuordnung von EN23619 (Tundra) erneut angepasst.
+
+```{r}
+#| label: h1-sensitivitaet-ausschluss
+#| echo: true
+
+fit <- function(d, label) {
+  cat("\n=====", label, "=====\n")
+  m <- lmer(z ~ forest_type * month + (1 | site), data = d, REML = TRUE)
+  print(anova(m, type = 3, ddf = "Satterthwaite"))
+  e <- emmeans(m, ~ forest_type)
+  print(summary(pairs(e), infer = c(TRUE, TRUE)))
+  mc <- as.data.frame(summary(pairs(emmeans(m, ~ forest_type | month)), infer = c(TRUE, TRUE)))
+  print(mc[mc$month %in% c("March", "June", "July", "November"), ])
+}
+d <- h1_model_data
+fit(droplevels(subset(d, !site %in% c("EN23619", "EN23614", "EN22063"))), "ohne reine Schwarzfichten-Standorte")
+fit(droplevels(subset(d, !site %in% c("EN23614", "EN23619"))), "ohne nasse Standorte")
+d2 <- d
+d2$forest_type <- as.character(d2$forest_type)
+d2$forest_type[d2$site == "EN23619"] <- "Tundra"
+d2$forest_type <- factor(d2$forest_type)
+fit(d2, "EN23619 als Tundra (alte Klassifikation)")
+```

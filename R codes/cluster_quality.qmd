@@ -1,0 +1,639 @@
+---
+title: "Standortübergreifende Auswertung der Masterchronologien"
+subtitle: "Qualitätskennzahlen, Clusteranalyse und Extremwachstumsjahre für alle 13 Standorte"
+author: ""
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+Dieses Dokument baut direkt auf den Ergebnissen der Masterchronologien-Pipeline (`masterchronologien_pipeline_112026.qmd`) auf und benötigt daher keine erneute Verarbeitung der rohen `.pos`-Dateien. Es werden drei zentrale Auswertungen erstellt: Qualitätskennzahlen je Standort (gesamter Zeitraum vs. gemeinsamer Überlappungszeitraum), eine standortübergreifende Clusteranalyse der Masterchronologien sowie eine Analyse gemeinsamer Extremwachstumsjahre.
+
+Das `results`-Objekt wird entweder direkt aus dem R-Environment übernommen (falls die Pipeline in derselben Sitzung bereits gelaufen ist) oder aus der am Ende der Pipeline gespeicherten `.rds`-Datei geladen.
+
+Alle Abbildungen und Tabellen dieses Dokuments werden automatisch in den Ergebnisordnern gespeichert (siehe Abschnitt Ausgabeordner); alle Beschriftungen darin sind auf Englisch.
+
+# Daten aus der Pipeline übernehmen
+
+## Pakete
+
+```{r}
+#| label: setup
+
+# Loads dplR, which provides rwi.stats() and the chronology objects used
+# throughout this document, and ggplot2 for the overlap visualization.
+
+library(dplR)
+library(ggplot2)
+```
+
+## Ausgabeordner und Speicherfunktion
+
+Abbildungen werden als PNG (300 dpi) und als PDF gespeichert, Tabellen als CSV. Die Ordner werden bei Bedarf angelegt. Alle Dateinamen beginnen mit `crosssite_`, damit sie nicht mit Dateien aus anderen Dokumenten kollidieren.
+
+```{r}
+#| label: ausgabeordner
+
+# Output folders for figures and tables, plus a helper that writes a plot
+# (base R or ggplot2 via print()) to PNG (300 dpi) and PDF.
+
+fig_dir <- "D:/Thesis Results structured/Abbildungen"
+tab_dir <- "D:/Thesis Results structured/Tabellen"
+for (d in c(fig_dir, tab_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+
+# plot_fun: a function without arguments that draws the plot.
+save_figure <- function(name, plot_fun, width = 7, height = 4.5, dpi = 300) {
+  png_file <- file.path(fig_dir, paste0(name, ".png"))
+  pdf_file <- file.path(fig_dir, paste0(name, ".pdf"))
+
+  png(png_file, width = width, height = height, units = "in", res = dpi)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  pdf(pdf_file, width = width, height = height)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  invisible(c(png_file, pdf_file))
+}
+```
+
+## Ergebnisse laden
+
+```{r}
+#| label: konfiguration
+
+# Path to the .rds file used as a fallback if 'results' is not already
+# available in the environment (created at the end of
+# masterchronologien_pipeline_112026.qmd).
+results_rds_path <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/results_masterchronologien.rds"
+
+```
+
+```{r}
+#| label: funktion-daten-laden
+
+# Loads 'results' either from the current environment (if the pipeline has
+# already run in this R session) or from disk.
+
+load_master_results <- function(rds_path) {
+  if (exists("results", envir = .GlobalEnv)) {
+    message("Using 'results' from the current environment.")
+    return(get("results", envir = .GlobalEnv))
+  }
+  if (file.exists(rds_path)) {
+    message("Loading 'results' from: ", rds_path)
+    return(readRDS(rds_path))
+  }
+  stop("No 'results' object found in the environment and no file at '",
+       rds_path, "'. Please run masterchronologien_pipeline_112026.qmd first.")
+}
+```
+
+```{r}
+#| label: daten-laden
+
+# Keeps only sites with a completed masterchronology (chosen_group was set
+# in the pipeline) and extracts both the averaged chronology and the
+# underlying cluster series for later use.
+
+results <- load_master_results(results_rds_path)
+
+master.list <- lapply(results, function(r) r$final$chron)
+master.list <- Filter(Negate(is.null), master.list)
+
+series.list <- lapply(results, function(r) r$final$series)
+series.list <- Filter(Negate(is.null), series.list)
+
+cat("Sites with a completed masterchronology:", length(master.list),
+    "of", length(results), "\n")
+```
+
+# Qualitätskennzahlen
+
+Für jeden Standort werden die üblichen Interserien-Kennzahlen (`rwi.stats()` aus `dplR`, u. a. mittlere Interserienkorrelation `rbar` und Expressed Population Signal `EPS`) sowie das daraus abgeleitete Signal-Rausch-Verhältnis (`SNR`) und der Autokorrelationskoeffizient erster Ordnung (`AR(1)`) der jeweiligen Standardchronologie einmal über den gesamten verfügbaren Zeitraum der jeweiligen Chronologie und einmal über den gemeinsamen Überlappungszeitraum aller 13 Standorte berechnet. So lässt sich beurteilen, wie stark sich die Signalqualität ändert, wenn man alle Chronologien auf denselben Vergleichszeitraum beschränkt.
+
+## Gemeinsamer Überlappungszeitraum
+
+```{r}
+#| label: funktion-subset-jahre
+
+# Restricts a series/chronology matrix to a given year range.
+
+subset_years <- function(x, start_year, end_year) {
+  yrs <- as.numeric(rownames(x))
+  x[yrs >= start_year & yrs <= end_year, , drop = FALSE]
+}
+```
+
+```{r}
+#| label: gemeinsamer-overlap
+
+# Determines the common overlap period across all sites, based on the
+# cluster series (these reflect the trees actually used per site).
+
+common_start <- max(sapply(series.list, function(x) min(as.numeric(rownames(x)))))
+common_end   <- min(sapply(series.list, function(x) max(as.numeric(rownames(x)))))
+
+cat("Common overlap period across all sites:", common_start, "-", common_end, "\n")
+```
+
+Die folgende Abbildung zeigt den verfügbaren Zeitraum jeder einzelnen Standort-Chronologie sowie den daraus resultierenden gemeinsamen Überlappungszeitraum (grau hinterlegt), der für die standortübergreifenden Vergleiche in diesem Dokument verwendet wird.
+
+```{r}
+#| label: fig-common-overlap
+#| fig-cap: "Time span of each site's chronology, with the common overlap period highlighted."
+
+# Visualizes the time span of every site's chronology (based on the
+# cluster series) and highlights the common overlap period used for
+# interseries comparisons throughout this document.
+
+span_df <- data.frame(
+  Site  = names(series.list),
+  Start = sapply(series.list, function(x) min(as.numeric(rownames(x)))),
+  End   = sapply(series.list, function(x) max(as.numeric(rownames(x))))
+)
+
+span_df <- span_df[order(span_df$Start), ]
+span_df$Site <- factor(span_df$Site, levels = span_df$Site)
+
+overlap_plot <- ggplot(span_df, aes(y = Site)) +
+  annotate("rect", xmin = common_start, xmax = common_end,
+           ymin = -Inf, ymax = Inf, fill = "grey70", alpha = 0.3) +
+  geom_segment(aes(x = Start, xend = End, yend = Site),
+               linewidth = 1.2, colour = "steelblue") +
+  geom_point(aes(x = Start), size = 1.6, colour = "steelblue4") +
+  geom_point(aes(x = End), size = 1.6, colour = "steelblue4") +
+  labs(x = "Calendar year", y = NULL) +
+  theme_classic(base_size = 10)
+
+overlap_plot
+
+save_figure("crosssite_common_overlap", function() print(overlap_plot))
+```
+
+## Kennzahlen-Tabelle
+
+Die folgende Tabelle fasst pro Standort und Zeitraum (gesamter Zeitraum vs. gemeinsamer Overlap) die Anzahl der verwendeten Bäume sowie die vier Qualitätskennzahlen (rbar, EPS, SNR, AR(1)) zusammen, sodass sich die Standorte direkt miteinander vergleichen lassen.
+
+```{r}
+#| label: quality-table
+
+# Computes rwi.stats() once over the full time scale and once restricted to
+# the common overlap period for every site, and builds one tidy table with
+# a clearly defined, non-redundant set of columns: site, period (including
+# the years covered), number of trees, mean rbar, EPS, the signal-to-noise
+# ratio (SNR = n*rbar/(1-rbar), the same relationship EPS is derived from)
+# and the lag-1 autocorrelation coefficient of the site's chronology. The
+# caption is built as a plain string and passed to kable() directly, the
+# same way as every other table in this document (avoiding Quarto's
+# tbl-cap/crossref table wrapping, which can trigger a LaTeX longtable
+# rendering bug with computed captions).
+
+quality_table <- do.call(rbind, lapply(names(series.list), function(site) {
+
+  s <- series.list[[site]]
+  chron_full    <- master.list[[site]]
+  chron_overlap <- subset_years(chron_full, common_start, common_end)
+
+  # Years covered by the full time scale of this site (row names of the
+  # ring-width series are the calendar years)
+  years_full <- as.numeric(rownames(s))
+  full_start <- min(years_full)
+  full_end   <- max(years_full)
+
+  stats_full    <- rwi.stats(s)
+  stats_overlap <- rwi.stats(subset_years(s, common_start, common_end))
+
+  # SNR = n * rbar / (1 - rbar); EPS = SNR / (SNR + 1)
+  snr_full    <- (stats_full$n.trees * stats_full$rbar.tot) / (1 - stats_full$rbar.tot)
+  snr_overlap <- (stats_overlap$n.trees * stats_overlap$rbar.tot) / (1 - stats_overlap$rbar.tot)
+
+  # Lag-1 autocorrelation of the site's chronology (standard series)
+  ar1_full    <- acf(chron_full$std, plot = FALSE, na.action = na.pass)$acf[2]
+  ar1_overlap <- acf(chron_overlap$std, plot = FALSE, na.action = na.pass)$acf[2]
+
+  rbind(
+    data.frame(
+      Site      = site,
+      Period    = paste0("Full time scale (", full_start, "-", full_end, ")"),
+      N_trees   = stats_full$n.trees,
+      Mean_rbar = round(stats_full$rbar.tot, 3),
+      EPS       = round(stats_full$eps, 3),
+      SNR       = round(snr_full, 2),
+      AR1       = round(ar1_full, 3)
+    ),
+    data.frame(
+      Site      = site,
+      Period    = paste0("Common overlap (", common_start, "-", common_end, ")"),
+      N_trees   = stats_overlap$n.trees,
+      Mean_rbar = round(stats_overlap$rbar.tot, 3),
+      EPS       = round(stats_overlap$eps, 3),
+      SNR       = round(snr_overlap, 2),
+      AR1       = round(ar1_overlap, 3)
+    )
+  )
+}))
+
+quality_caption <- paste0(
+  "Quality metrics of the master chronologies over the entire available ",
+  "time scale (years given per site) and over the common overlap period (",
+  common_start, "-", common_end, ")."
+)
+
+# Save the table as CSV (with the same column names as shown in the PDF)
+quality_table_export <- quality_table
+names(quality_table_export) <- c("Site", "Period", "N trees", "Mean rbar", "EPS", "SNR", "AR(1)")
+write.csv(quality_table_export,
+          file.path(tab_dir, "crosssite_quality_metrics.csv"),
+          row.names = FALSE)
+
+knitr::kable(
+  quality_table,
+  row.names = FALSE,
+  col.names = c("Site", "Period", "N trees", "Mean rbar", "EPS", "SNR", "AR(1)"),
+  caption = quality_caption,
+  format = "latex",
+  longtable = FALSE
+)
+```
+
+# Clusteranalyse der Masterchronologien
+
+Um standortübergreifende Ähnlichkeiten im Wachstumsverlauf zu identifizieren, werden die Standardchronologien (`std`) hierarchisch geclustert. Dabei wird folgendes Vorgehen umgesetzt:
+
+1.  Die ersten Jahre jeder Chronologie werden entfernt, da einige Chronologien am Anfang stark abweichende Werte zeigen.
+2.  Alle Chronologien werden auf den gemeinsamen Überlappungszeitraum beschränkt, damit unterschiedliche Chronologielängen das Clusterergebnis nicht verzerren.
+3.  Die Chronologien werden z-standardisiert, damit Unterschiede in der Amplitude der Wachstumsschwankungen das Ergebnis nicht dominieren.
+4.  Auf den standardisierten, überlappenden Reihen wird eine Korrelationsmatrix berechnet, in eine Distanzmatrix (`d = 1 - r`) überführt und mittels Average-Linkage (UPGMA) geclustert.
+
+## Vorbereitung: Trimmen und gemeinsamer Overlap
+
+```{r}
+#| label: konfiguration-cluster
+
+# Parameters controlling the clustering step below.
+
+skip_first_years <- 5   # number of initial years removed per chronology
+n_clusters        <- 4  # number of clusters for the hierarchical clustering
+n_extreme_marker  <- 5  # number of peak values marked per chronology in the plot
+```
+
+```{r}
+#| label: funktionen-cluster-vorbereitung
+
+# Three helper functions: remove the first n_skip years of every
+# chronology, restrict all chronologies to their common overlap period,
+# and build a shared year x site matrix of standard chronologies.
+
+trim_start_years <- function(master_list, n_skip) {
+  lapply(master_list, function(x) {
+    yrs <- as.numeric(rownames(x))
+    x[yrs >= min(yrs) + n_skip, , drop = FALSE]
+  })
+}
+
+restrict_to_common_overlap <- function(master_list) {
+  starts <- sapply(master_list, function(x) min(as.numeric(rownames(x))))
+  ends   <- sapply(master_list, function(x) max(as.numeric(rownames(x))))
+
+  common_start <- max(starts)
+  common_end   <- min(ends)
+
+  trimmed <- lapply(master_list, function(x) subset_years(x, common_start, common_end))
+
+  list(data = trimmed, start = common_start, end = common_end)
+}
+
+build_std_matrix <- function(master_list, years) {
+  mat <- sapply(master_list, function(x) {
+    x$std[match(years, as.numeric(rownames(x)))]
+  })
+  rownames(mat) <- years
+  mat
+}
+```
+
+```{r}
+#| label: cluster-vorbereitung
+
+# Applies the trimming and overlap restriction, then builds and
+# z-standardizes the site x year matrix used for clustering.
+
+master.clean <- trim_start_years(master.list, skip_first_years)
+
+overlap_info  <- restrict_to_common_overlap(master.clean)
+master.clean  <- overlap_info$data
+cluster_years <- overlap_info$start:overlap_info$end
+
+cat("Period used for the cluster analysis:",
+    overlap_info$start, "-", overlap_info$end, "\n")
+
+mat        <- build_std_matrix(master.clean, cluster_years)
+mat.scaled <- scale(mat)
+```
+
+## Clusterberechnung und Dendrogramm
+
+```{r}
+#| label: clusterberechnung
+
+# Computes the correlation matrix, converts it to a distance matrix
+# (d = 1 - r) and runs average-linkage hierarchical clustering.
+
+cor.mat  <- cor(mat.scaled, use = "pairwise.complete.obs")
+dist.mat <- as.dist(1 - cor.mat)
+hc       <- hclust(dist.mat, method = "average")
+groups   <- cutree(hc, k = n_clusters)
+
+cluster_df <- data.frame(Site = names(groups), Cluster = groups, row.names = NULL)
+knitr::kable(cluster_df[order(cluster_df$Cluster), ], row.names = FALSE,
+             caption = "Cluster assignment per site.",
+             format = "latex", longtable = FALSE)
+
+# Save the cluster assignment as its own small file, so other documents
+# (e.g. the site map) can load it directly instead of relying on a
+# manually copied, hardcoded table that can silently go out of sync.
+saveRDS(
+  cluster_df,
+  "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/cluster_assignment_standortuebergreifend.rds"
+)
+
+# Save the cluster assignment as a table (CSV) as well
+write.csv(cluster_df[order(cluster_df$Cluster), ],
+          file.path(tab_dir, "crosssite_cluster_assignment.csv"),
+          row.names = FALSE)
+```
+
+```{r}
+#| label: fig-dendrogramm
+#| fig-cap: "Dendrogram of the master chronologies (average linkage)."
+
+# Plots the dendrogram, highlights the chosen number of clusters and
+# saves the figure.
+
+plot_site_dendrogram <- function() {
+  plot(hc, xlab = "Site", ylab = "Distance (1 - r)", sub = "", main = "")
+  rect.hclust(hc, k = n_clusters, border = "red")
+}
+
+plot_site_dendrogram()
+
+save_figure("crosssite_dendrogram_master_chronologies", plot_site_dendrogram)
+```
+
+## Abbildung: Clustered Masterchronologies
+
+Für jeden Cluster wird ein eigenes Panel mit den zugehörigen (standardisierten) Chronologien gezeichnet; die jeweils fünf höchsten Werte je Chronologie werden markiert. Die Funktion ist so gebaut, dass sie mit jeder Cluster-Anzahl `n_clusters` funktioniert.
+
+```{r}
+#| label: funktion-cluster-plot
+
+# Draws one panel per cluster (colour-blind-friendly Okabe-Ito palette)
+# plus a shared legend panel, and marks the top n_extreme_marker values
+# per chronology.
+
+plot_clustered_chronologies <- function(mat, years, groups, n_clusters, n_extreme_marker = 5) {
+
+  cb_palette <- c(
+    "#0072B2", "#E69F00", "#009E73", "#D55E00",
+    "#CC79A7", "#56B4E9", "#F0E442", "#000000"
+  )
+  cols <- rep(cb_palette, length.out = ncol(mat))
+  names(cols) <- colnames(mat)
+
+  n_row <- ceiling(n_clusters / 2)
+  panel_ids <- matrix(seq_len(n_row * 2), nrow = n_row, byrow = TRUE)
+  legend_id <- max(panel_ids) + 1
+  layout(cbind(panel_ids, legend_id), widths = c(4, 4, 2.3))
+
+  global_ylim <- range(mat, na.rm = TRUE)
+
+  for (g in seq_len(n_clusters)) {
+    members <- names(groups)[groups == g]
+
+    par(mar = c(4, 4, 2, 1))
+    plot(NA, xlim = range(years), ylim = global_ylim,
+         xlab = "Year", ylab = "Standardized RWI", main = paste("Cluster", g))
+    grid(col = "grey85", lty = 3)
+
+    for (m in members) {
+      vals <- mat[, m]
+      lines(years, vals, col = cols[m], lwd = 1.2)
+
+      valid <- which(!is.na(vals))
+      top_n <- valid[order(vals[valid], decreasing = TRUE)][seq_len(min(n_extreme_marker, length(valid)))]
+      points(years[top_n], vals[top_n], pch = 16, cex = 0.5, col = cols[m])
+    }
+  }
+
+  par(mar = c(1, 1, 1, 1))
+  plot.new()
+  y <- 0.97
+  for (g in seq_len(n_clusters)) {
+    members <- names(groups)[groups == g]
+
+    text(0.02, y, labels = paste("Cluster", g), adj = c(0, 0.5), font = 2, cex = 0.95)
+    y <- y - 0.045
+
+    for (m in members) {
+      segments(0.02, y, 0.08, y, col = cols[m], lwd = 1.2)
+      points(0.05, y, pch = 16, col = cols[m], cex = 0.7)
+      text(0.10, y, labels = m, adj = c(0, 0.5), cex = 0.8)
+      y <- y - 0.04
+    }
+    y <- y - 0.03
+  }
+
+  layout(1)
+}
+```
+
+```{r}
+#| label: fig-cluster-plot
+#| fig-width: 12
+#| fig-height: 7
+#| fig-cap: "Clustered master chronologies."
+
+plot_clustered_chronologies(mat.scaled, cluster_years, groups, n_clusters, n_extreme_marker)
+
+save_figure("crosssite_clustered_master_chronologies",
+            function() plot_clustered_chronologies(mat.scaled, cluster_years, groups,
+                                                   n_clusters, n_extreme_marker),
+            width = 12, height = 7)
+```
+
+# Extremwachstumsjahre
+
+Zur Identifikation besonders auffälliger Jahre werden für jeden Standort die `n_extreme` Jahre mit dem höchsten bzw. niedrigsten Ringbreitenindex (RWI) der vollständigen Standardchronologie (nicht auf den Overlap-Zeitraum beschränkt) ermittelt. Anschließend wird geprüft, welche Jahre an mehreren Standorten gleichzeitig als Extremjahr auftreten. Hier wird zwischen Jahren mit besonders starkem Wachstum ("High Growth") und Jahren mit besonders eingeschränktem Wachstum ("Low Growth") unterschieden.
+
+## Extremjahre je Standort
+
+```{r}
+#| label: konfiguration-extremjahre
+
+n_extreme <- 2   # number of extreme years per site and direction
+min_sites <- 2   # minimum number of sites for a year to count as "shared"
+```
+
+```{r}
+#| label: funktion-extreme-tabelle
+
+# Builds a long table with the n_extreme highest and lowest RWI years per
+# site (one row per site/type/rank).
+
+build_extreme_table <- function(master_list, n_extreme = 5) {
+  do.call(rbind, lapply(names(master_list), function(name) {
+
+    years  <- as.numeric(rownames(master_list[[name]]))
+    values <- master_list[[name]]$std
+
+    max_idx <- order(values, decreasing = TRUE)[seq_len(min(n_extreme, length(values)))]
+    min_idx <- order(values, decreasing = FALSE)[seq_len(min(n_extreme, length(values)))]
+
+    data.frame(
+      Site = name,
+      Type = rep(c("Max", "Min"), each = length(max_idx)),
+      Rank = rep(seq_along(max_idx), 2),
+      Year = c(years[max_idx], years[min_idx]),
+      RWI  = round(c(values[max_idx], values[min_idx]), 3)
+    )
+  }))
+}
+
+extreme_table <- build_extreme_table(master.list, n_extreme)
+
+knitr::kable(
+  extreme_table,
+  row.names = FALSE,
+  caption = paste0("Extreme growth years per master chronology (top ", n_extreme, " maxima/minima)."),
+  format = "latex",
+  longtable = FALSE
+)
+```
+
+## Gemeinsame Extremjahre über mehrere Standorte
+
+```{r}
+#| label: funktion-gemeinsame-extremjahre
+
+# Summarises extreme years that occur at least 'min_sites' times.
+# 'type_filter' = "Max"/"Min" restricts to one direction; NULL considers
+# both directions together.
+
+summarize_shared_years <- function(extreme_table, type_filter = NULL, min_sites = 2) {
+
+  df <- extreme_table
+  if (!is.null(type_filter)) df <- df[df$Type == type_filter, ]
+
+  agg_sites <- aggregate(Site ~ Year, data = df,
+                          FUN = function(x) paste(x, collapse = ", "))
+  agg_count <- aggregate(Site ~ Year, data = df, FUN = length)
+  names(agg_count)[2] <- "N_sites"
+
+  merged <- merge(agg_sites, agg_count, by = "Year")
+  merged <- merged[merged$N_sites >= min_sites, ]
+  merged <- merged[order(merged$Year), ]
+  names(merged) <- c("Year", "Sites", "N sites")   # English column headers
+  merged
+}
+
+# Renders a table with kable(), or a plain message if the table has no
+# rows. An empty data frame passed to kable() can break PDF rendering
+# (LaTeX longtable "infinite glue shrinkage" error), so this guard avoids
+# that entirely.
+print_table_or_message <- function(df, caption, empty_message) {
+  if (nrow(df) == 0) {
+    cat(empty_message, "\n")
+  } else {
+    print(knitr::kable(df, row.names = FALSE, caption = caption,
+                        format = "latex", longtable = FALSE))
+  }
+}
+```
+
+```{r}
+#| label: extremjahre-tabellen
+
+# Builds the three shared-year tables: any direction, high growth only,
+# and low growth only.
+
+shared_extreme_years <- summarize_shared_years(extreme_table, type_filter = NULL, min_sites = min_sites)
+high_growth_years    <- summarize_shared_years(extreme_table, type_filter = "Max", min_sites = min_sites)
+low_growth_years     <- summarize_shared_years(extreme_table, type_filter = "Min", min_sites = min_sites)
+```
+
+```{r}
+#| label: tab-shared-extreme-years
+#| results: asis
+
+print_table_or_message(
+  shared_extreme_years,
+  caption = "Shared extreme years across sites (either direction).",
+  empty_message = paste0(
+    "No year reaches the threshold of at least ", min_sites,
+    " sites for a shared extreme year (either direction)."
+  )
+)
+```
+
+```{r}
+#| label: tab-high-growth
+#| results: asis
+
+print_table_or_message(
+  high_growth_years,
+  caption = "Shared high-growth years across sites.",
+  empty_message = paste0(
+    "No year reaches the threshold of at least ", min_sites,
+    " sites for a shared high-growth year."
+  )
+)
+```
+
+```{r}
+#| label: tab-low-growth
+#| results: asis
+
+print_table_or_message(
+  low_growth_years,
+  caption = "Shared low-growth years across sites.",
+  empty_message = paste0(
+    "No year reaches the threshold of at least ", min_sites,
+    " sites for a shared low-growth year."
+  )
+)
+```
+
+```{r}
+#| label: extremjahre-export
+
+# Exports the extreme-year tables to CSV in the table folder.
+
+write.csv(extreme_table,        file.path(tab_dir, "crosssite_extreme_years_per_site.csv"), row.names = FALSE)
+write.csv(shared_extreme_years, file.path(tab_dir, "crosssite_shared_extreme_years.csv"),   row.names = FALSE)
+write.csv(high_growth_years,    file.path(tab_dir, "crosssite_high_growth_years.csv"),      row.names = FALSE)
+write.csv(low_growth_years,     file.path(tab_dir, "crosssite_low_growth_years.csv"),       row.names = FALSE)
+```
+
+# Zusammenfassung
+
+-   **Qualitätskennzahlen** (`quality_table`): mittlere Interserienkorrelation, EPS, SNR und AR(1) je Standort, gesamter Zeitraum vs. gemeinsamer Overlap (`r common_start`–`r common_end`).
+-   **Clusteranalyse** (`groups`, Abbildung "Clustered master chronologies"): `r n_clusters` Cluster auf Basis z-standardisierter Chronologien im gemeinsamen, um `r skip_first_years` Anfangsjahre bereinigten Überlappungszeitraum.
+-   **Extremwachstumsjahre** (`extreme_table`, `shared_extreme_years`, `high_growth_years`, `low_growth_years`): standortweise und standortübergreifende Extremjahre.

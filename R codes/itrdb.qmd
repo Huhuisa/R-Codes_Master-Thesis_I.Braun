@@ -1,0 +1,740 @@
+---
+title: "Vergleich der Masterchronologien mit ITRDB-Chronologien"
+subtitle: "Picea glauca und Picea mariana, Zielzeitraum 1978–2021"
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+# Ziel und Vorgehen
+
+Ziel dieses Dokuments ist es zu prüfen, ob die eigenen Masterchronologien (13 Standorte, A bis M) dasselbe regionale Wachstumssignal enthalten wie frei verfügbare Chronologien aus der ITRDB (International Tree-Ring Data Bank). Stimmen die Jahr-zu-Jahr-Schwankungen gut überein, spricht das dafür, dass die eigenen Chronologien ein echtes, klimatisch geprägtes Signal tragen und sauber datiert sind.
+
+Der Ablauf ist:
+
+1.  Die ITRDB-Rohmessungen werden geladen und kontrolliert (Rohdaten oder schon standardisiert?).
+2.  Sie werden mit derselben Methode detrendet wie die eigenen Chronologien (Spline, 30 Jahre Wellenlänge, 50 % Frequenz-Cutoff) und zu Chronologien gemittelt.
+3.  Die Datensätze AK154 und AK155 stammen aus derselben Region und werden zusätzlich zu einer gemeinsamen Chronologie zusammengefasst.
+4.  Eigene und ITRDB-Chronologien werden über die gemeinsamen Jahre korreliert.
+5.  Die Ergebnisse werden im Analyseblock am Ende ausgewertet.
+
+Die Daten stammen aus der ITRDB und sind unter den folgenden Verzeichnissen abrufbar:
+
+-   `/pub/data/paleo/treering/measurements/northamerica/canada/`
+-   `/pub/data/paleo/treering/measurements/northamerica/usa/`
+
+Die dort gelisteten Datensätze wurden nach ihrer geographischen Lage, den Arten *Picea glauca* und *Picea mariana* sowie der Zeitspanne 1978–2021 gefiltert. Keiner der gefundenen Datensätze reicht bis 2021.
+
+# Pakete, Pfade und Parameter
+
+**Was passiert hier?** Es werden die benötigten Pakete geladen, alle Dateipfade und Parameter an einer Stelle festgelegt und die Tabelle mit den Standortkandidaten eingelesen. Die Parameter steuern später die Auswertung: `n_min` ist die Mindestzahl an Serien pro Jahr (für eigene und ITRDB-Chronologie), `min_jahre` die Mindestzahl gemeinsamer Jahre, ab der eine Korrelation berechnet wird. `kombi` legt fest, welche ITRDB-Datensätze zu einer gemeinsamen Chronologie zusammengefasst werden.
+
+```{r}
+library(tidyverse)
+library(dplR)
+library(maps)   # Hinweis: maps::map maskiert purrr::map -> unten immer purrr::map_* verwenden
+
+# Tabellen als einfache LaTeX-tabular-Tabellen (kein longtable, kein Seitenumbruch
+# innerhalb einer Tabelle); lange Tabellen werden in Blöcke zu 20 Zeilen geteilt
+tabelle <- function(x, name = NULL, ...) {
+  x <- as.data.frame(x)
+  if (!is.null(name)) {            # Tabelle zusätzlich als CSV speichern
+    x_csv <- x
+    cn <- list(...)$col.names
+    if (!is.null(cn) && length(cn) == ncol(x_csv)) names(x_csv) <- cn
+    write.csv(x_csv, file.path(pfad_tab, paste0(name, ".csv")),
+              row.names = FALSE, fileEncoding = "UTF-8")
+  }
+  if (nrow(x) == 0) return(knitr::asis_output("\n\n*(keine Einträge)*\n\n"))
+  idx <- split(seq_len(nrow(x)), ceiling(seq_len(nrow(x)) / 20))
+  teile <- vapply(idx, function(i)
+    knitr::kable(x[i, , drop = FALSE], format = "latex", booktabs = TRUE,
+                 longtable = FALSE, linesep = "", row.names = FALSE, ...),
+    character(1))
+  knitr::asis_output(paste0(
+    "\n\n```{=latex}\n\\begingroup\\small\n",
+    paste(teile, collapse = "\n\\medskip\n"),
+    "\n\\endgroup\n```\n\n"))
+}
+
+# Abbildung als PNG (300 dpi) speichern und unverändert zurückgeben,
+# damit sie im Dokument trotzdem angezeigt wird
+abb <- function(p, name, breite = 7, hoehe = 4.5) {
+  ggsave(file.path(pfad_abb, paste0(name, ".png")), plot = p,
+         width = breite, height = hoehe, units = "in", dpi = 300, bg = "white")
+  p
+}
+
+# Pfade
+pfad_csv    <- "D:/Thesis Results structured/Tabellen/ITRDB_Standortkandidaten_mit_Links.csv"
+ziel_ordner <- "D:/Thesis Results structured/Literatur, Infos/itrdb"
+pfad_rds    <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/results_masterchronologien.rds"
+pfad_out    <- "D:/Thesis Results structured/Tabellen/itrdb_vergleich_korrelationen.csv"
+pfad_abb    <- "D:/Thesis Results structured/Abbildungen"   # alle Abbildungen (PNG)
+pfad_tab    <- "D:/Thesis Results structured/Tabellen"      # alle Tabellen (CSV)
+dir.create(pfad_abb, showWarnings = FALSE, recursive = TRUE)
+dir.create(pfad_tab, showWarnings = FALSE, recursive = TRUE)
+
+# Parameter
+n_min      <- 5    # Mindestanzahl Serien pro Jahr (eigene und ITRDB-Chronologie)
+min_jahre  <- 20   # Mindestanzahl gemeinsamer Jahre für eine Korrelation
+
+# ITRDB-Datensätze, die zusätzlich zu einer gemeinsamen Chronologie zusammengefasst werden
+kombi <- list(AK154_155 = c("AK154", "AK155"))
+
+d <- read_delim(pfad_csv, delim = ";",
+                locale = locale(encoding = "UTF-8", decimal_mark = "."),
+                show_col_types = FALSE)
+```
+
+# Daten herunterladen
+
+**Was passiert hier?** Für jeden ITRDB-Datensatz aus der Tabelle wird die Rohdatendatei von NOAA geladen. Dateien, die schon im Zielordner liegen, werden übersprungen. Am Ende werden die vorhandenen Dateien aufgelistet.
+
+```{r}
+dir.create(ziel_ordner, showWarnings = FALSE, recursive = TRUE)
+
+urls <- d %>% distinct(ITRDB_ID, Daten_URL)
+
+for (i in seq_len(nrow(urls))) {
+  ziel <- file.path(ziel_ordner, basename(urls$Daten_URL[i]))
+  if (!file.exists(ziel)) {
+    download.file(urls$Daten_URL[i], ziel, mode = "wb", quiet = TRUE)
+  }
+}
+
+list.files(ziel_ordner)
+```
+
+**Was ist zu sehen?** Im Ordner liegen fünf Dateien, drei aus Alaska (AK081, AK154, AK155) und zwei aus Kanada (CANA501, CANA552).
+
+# Karte der Standorte
+
+**Was passiert hier?** Aus der Spalte `Raeumliche_Markierung` wird die Lagekategorie (NAH, REGIONAL, FERN) abgeleitet. Die 13 eigenen Standorte werden mit ihren Koordinaten auf einer Karte dargestellt und nach dieser Kategorie eingefärbt.
+
+```{r}
+#| fig-cap: "Lage der eigenen Standorte (A bis M), eingefärbt nach Lagekategorie."
+d <- d %>% mutate(Klasse = word(Raeumliche_Markierung, 1))
+
+standorte <- d %>% distinct(Standort_Buchstabe, Laenge_Grad, Breite_Grad, Klasse)
+
+p <- ggplot() +
+  geom_polygon(data = map_data("world"),
+               aes(long, lat, group = group),
+               fill = "grey92", colour = "grey60") +
+  geom_point(data = standorte,
+             aes(Laenge_Grad, Breite_Grad, colour = Klasse), size = 3) +
+  geom_text(data = standorte,
+            aes(Laenge_Grad, Breite_Grad, label = Standort_Buchstabe),
+            nudge_y = 0.4, size = 3) +
+  coord_quickmap(xlim = c(-170, -120), ylim = c(58, 70)) +
+  labs(x = "Länge", y = "Breite", colour = "Lage") +
+  theme_minimal()
+
+abb(p, "01_karte_standorte")
+```
+
+**Was ist zu sehen?** Die Buchstaben A bis M bezeichnen die 13 Standorte, die über Alaska und das angrenzende Yukon verteilt sind. Die graue Linie in der Karte ist die Grenze zwischen Alaska und Kanada. Die meisten Standorte liegen im zentralen und nördlichen Alaska. Die Standorte I und J liegen eng zusammen im Westen, Standort M liegt am weitesten im Südosten. Die Farbe gibt die Lagekategorie aus der Standorttabelle an. Sie wird im Analyseblock verwendet, um zu prüfen, ob die Übereinstimmung mit der räumlichen Nähe zusammenhängt.
+
+# Zeitliche Abdeckung der Datensätze
+
+**Was passiert hier?** Für jeden ITRDB-Datensatz wird das erste und letzte Messjahr als Balken dargestellt. Der orange Streifen markiert den Zielzeitraum 1978–2021, in dem die eigenen Daten liegen.
+
+```{r}
+#| fig-cap: "Zeitliche Abdeckung der ITRDB-Datensätze."
+p <- d %>%
+  distinct(ITRDB_ID, Baumart, Erstes_Messjahr, Letztes_Messjahr) %>%
+  mutate(Label = paste(ITRDB_ID, Baumart)) %>%
+  ggplot(aes(y = reorder(Label, Erstes_Messjahr))) +
+  annotate("rect", xmin = 1978, xmax = 2021, ymin = -Inf, ymax = Inf,
+           alpha = 0.15, fill = "orange") +
+  geom_segment(aes(x = Erstes_Messjahr, xend = Letztes_Messjahr, yend = Label),
+               linewidth = 4, colour = "darkgreen") +
+  labs(x = "Jahr", y = NULL, caption = "Orange: Zielzeitraum 1978–2021") +
+  theme_minimal()
+
+abb(p, "02_zeitliche_abdeckung")
+```
+
+**Was ist zu sehen?** Alle fünf Datensätze reichen weit zurück, CANA552 bis 1522, CANA501 bis 1579, AK154 bis 1648, AK155 bis 1776 und AK081 bis 1848. Sie enden aber alle vor 2021, nämlich zwischen 2004 (AK081) und 2013 (AK154, AK155). Der Zielzeitraum wird deshalb nur teilweise abgedeckt, und für die Jahre nach 2013 gibt es keinen Vergleich.
+
+# Ringbreiten einlesen
+
+**Was passiert hier?** Die NOAA-Dateien sind tab-getrennte Tabellen mit Kommentarzeilen (`#`) im Kopf. Die Funktion `einlesen_noaa()` entfernt die Kommentarzeilen, macht die Jahreszahl zum Zeilennamen und wandelt die Tabelle in ein `rwl`-Objekt um (eine Spalte pro Serie). Anschließend wird für jeden Datensatz gezählt, wie viele Serien und Jahre er enthält.
+
+```{r}
+einlesen_noaa <- function(datei) {
+  x <- readLines(datei, warn = FALSE)
+  x <- x[!grepl("^#", x) & nzchar(trimws(x))]
+  df <- read.delim(text = paste(x, collapse = "\n"),
+                   header = TRUE, check.names = FALSE)
+  rownames(df) <- df[[1]]          # erste Spalte (age_CE) = Jahr
+  df <- df[, -1, drop = FALSE]     # übrige Spalten = Serien
+  as.rwl(df)
+}
+
+dateien <- list.files(ziel_ordner, pattern = "-rwl-noaa\\.txt$", full.names = TRUE)
+
+rwl_liste <- purrr::map(dateien, einlesen_noaa)
+names(rwl_liste) <- toupper(str_extract(basename(dateien), "^[a-z0-9]+"))
+
+# Übersicht: Serien und Jahre pro Datensatz
+uebersicht <- purrr::imap_dfr(rwl_liste, ~ tibble(
+  Datensatz = .y,
+  Serien    = ncol(.x),
+  Jahre     = nrow(.x),
+  Von       = min(as.numeric(rownames(.x))),
+  Bis       = max(as.numeric(rownames(.x)))
+))
+
+tabelle(uebersicht, name = "01_itrdb_uebersicht")
+```
+
+**Was ist zu sehen?** AK154 ist mit 339 Serien der größte Datensatz, gefolgt von AK155 (213), CANA501 (97), AK081 (91) und CANA552 (77). Die kanadischen Datensätze haben weniger Serien, aber längere Zeiträume (428 bzw. 486 Jahre).
+
+# Kontrolle: Rohdaten oder bereits detrendet?
+
+**Was passiert hier?** Bevor die ITRDB-Datensätze mit derselben Methode wie die eigenen Masterchronologien detrendet werden (Spline, 30 Jahre Wellenlänge, 50 % Frequenz-Cutoff), muss klar sein, dass es sich um **Rohmessungen** handelt. Wären die Reihen schon standardisiert, würde doppelt detrendet.
+
+**Ergebnis der Prüfung:** Die Header aller fünf Datensätze (AK081, AK154, AK155, CANA501, CANA552) weisen sie als „Raw Measurements“ aus, alle Serien heißen `…_raw` und sind als Gesamtringbreite in Millimeter definiert. Das Detrending ist daher richtig. Die Einheitenzeile der NOAA-Vorlage (0,01 mm bzw. 0,001 mm je nach Endmarker) spielt keine Rolle, weil der Spline per Quotient detrendet und die Einheit dabei herausfällt.
+
+Der folgende Code wiederholt die Prüfung bei jedem Rendern und **bricht ab**, wenn ein Datensatz nicht eindeutig als Rohdaten gekennzeichnet ist (z. B. nach dem Ergänzen weiterer Datensätze). Er liest dazu die Header aus und vergleicht Serienzahl, Serienendung `_raw` und Einheit Millimeter. Zusätzlich wird numerisch geprüft: Bei bereits standardisierten Reihen liegen die Mittelwerte aller Serien bei etwa 1 (Spalte „Indexverdacht“).
+
+```{r}
+lese_header <- function(datei) {
+  x <- trimws(readLines(datei, warn = FALSE))          # trimws entfernt auch evtl. \r
+  h <- x[startsWith(x, "#")]                           # alle Kommentarzeilen
+  # Serien-Definitionen: "## name<TAB>total ring width,..."; die Jahres-Spalte
+  # (ebenfalls eine "##"-Zeile, aber keine Ringbreite) wird ausgeschlossen
+  s <- h[startsWith(h, "##") & grepl("ring width", h, fixed = TRUE)]
+  serien <- trimws(sub("^##", "", vapply(strsplit(s, "\t", fixed = TRUE),
+                                         `[`, "", 1)))
+  beschr <- h[grepl("Data_Download_Description:", h, fixed = TRUE)][1]
+  tibble(
+    Datensatz  = toupper(str_extract(basename(datei), "^[a-z0-9]+")),
+    Header_Raw = isTRUE(grepl("Raw Measurements", beschr, fixed = TRUE)),
+    n_Serien   = length(serien),
+    n_raw      = sum(endsWith(serien, "_raw")),
+    Einheit_mm = length(s) > 0 && all(grepl("millimeter", s, fixed = TRUE))
+  )
+}
+
+werte <- purrr::imap_dfr(rwl_liste, function(r, name) {
+  v  <- unlist(r, use.names = FALSE)
+  v  <- v[!is.na(v)]
+  sm <- colMeans(r, na.rm = TRUE)
+  tibble(Datensatz = name,
+         Mittel = mean(v), Min = min(v), Max = max(v),
+         Indexverdacht = all(abs(sm - 1) < 0.05, na.rm = TRUE))
+})
+
+pruefung <- purrr::map_dfr(dateien, lese_header) %>%
+  mutate(OK = Header_Raw & n_Serien > 0 & n_raw == n_Serien & Einheit_mm) %>%
+  left_join(werte, by = "Datensatz")
+
+tabelle(pruefung, name = "02_rohdatenpruefung", digits = 2,
+             col.names = c("Datensatz", "Header: Raw", "Serien", "davon raw",
+                           "Einheit mm", "OK", "Mittel", "Min", "Max",
+                           "Indexverdacht"))
+
+if (!all(pruefung$OK %in% TRUE)) {
+  stop("Nicht eindeutig als Rohdaten gekennzeichnet. Header der Dateien prüfen, ",
+       "bevor detrendet wird:\n",
+       paste(capture.output(print(as.data.frame(pruefung))), collapse = "\n"))
+}
+if (any(pruefung$Indexverdacht %in% TRUE)) {
+  stop("Serienmittel liegen bei ca. 1 (Indexverdacht): ",
+       paste(pruefung$Datensatz[pruefung$Indexverdacht %in% TRUE], collapse = ", "))
+}
+```
+
+**Was ist zu sehen?** In allen fünf Datensätzen stimmt die Zahl der Serien mit der Zahl der `_raw`-Serien überein, die Header nennen Rohmessungen in Millimeter, und die Spalte „OK“ ist überall wahr. Die Mittelwerte liegen zwischen 0,24 mm (CANA501) und 0,94 mm (AK154), die Maxima zwischen etwa 2 und 6,8 mm. Das sind typische Rohwerte für langsam wachsende Fichten. Bei Indexwerten läge der Mittelwert dagegen bei etwa 1. Das Minimum von 0 mm in AK154, CANA501 und CANA552 weist auf fehlende Ringe hin. Das stört das Detrending nicht, weil die Division durch die Trendkurve auch bei 0 einen gültigen Wert liefert.
+
+# Ringbreiten-Kurven (ein Plot pro Datensatz)
+
+**Was passiert hier?** Für jeden Datensatz werden alle Serien als „Spaghetti-Plot“ gezeichnet. Jede Serie ist eine Linie, die Linien sind untereinander versetzt, damit man Beginn und Ende der einzelnen Serien erkennt. Die Reihenfolge der fünf Abbildungen ist AK081, AK154, AK155, CANA501, CANA552.
+
+```{r}
+purrr::walk2(rwl_liste, names(rwl_liste), function(r, n) {
+  png(file.path(pfad_abb, paste0("03_ringbreiten_", n, ".png")),
+      width = 7, height = 4.5, units = "in", res = 300)
+  plot(r, plot.type = "spag", main = n)
+  invisible(dev.off())
+  plot(r, plot.type = "spag", main = n)   # Anzeige im Dokument
+})
+```
+
+**Was ist zu sehen?** Jede Linie entspricht einem Kern bzw. Baum, die waagerechte Ausdehnung zeigt, welche Jahre er abdeckt. In den Alaska-Datensätzen (AK081, AK154, AK155) beginnen die meisten Serien erst im 19. und 20. Jahrhundert, nach links wird die Zahl der Serien deutlich geringer. In AK154 und AK155 setzen besonders viele Serien im 20. Jahrhundert ein. Die kanadischen Datensätze (CANA501, CANA552) enthalten dagegen einzelne Serien, die bis ins 16. bzw. 17. Jahrhundert zurückreichen, und eine gleichmäßigere Verteilung der Serienanfänge über die Jahrhunderte. Die Ringbreiten selbst sind in dieser Darstellung klein und eher zum Erkennen der Serienlängen geeignet.
+
+# Stichprobentiefe: Anzahl Serien pro Jahr
+
+**Was passiert hier?** Für jeden Datensatz wird gezählt, wie viele Serien in jedem Jahr Werte haben. Die Stichprobentiefe bestimmt, wie zuverlässig die mittlere Chronologie in einem Jahr ist.
+
+```{r}
+#| fig-cap: "Stichprobentiefe der ITRDB-Datensätze."
+tiefe <- purrr::imap_dfr(rwl_liste, ~ tibble(
+  Datensatz = .y,
+  Jahr = as.numeric(rownames(.x)),
+  n = rowSums(!is.na(.x))
+))
+
+p <- ggplot(tiefe, aes(Jahr, n, colour = Datensatz)) +
+  annotate("rect", xmin = 1978, xmax = 2021, ymin = -Inf, ymax = Inf,
+           alpha = 0.15, fill = "orange") +
+  geom_line() +
+  labs(x = "Jahr", y = "Anzahl Serien", caption = "Orange: Zielzeitraum 1978–2021") +
+  theme_minimal()
+
+abb(p, "04_stichprobentiefe")
+```
+
+**Was ist zu sehen?** AK154 steigt auf über 300 Serien, AK155 auf etwa 200 und AK081 auf etwa 90. Alle drei haben ihre höchste Stichprobentiefe erst im 20. Jahrhundert, davor sind es nur wenige Serien. CANA501 und CANA552 haben dagegen über Jahrhunderte hinweg eine mittlere, relativ konstante Serienzahl von etwa 50 bis 80. In den letzten Jahren fällt die Zahl in allen Alaska-Datensätzen ab, bei AK081 am stärksten (die jüngsten Jahre sind nur noch durch wenige Serien belegt). Im Zielzeitraum liegen die Alaska-Datensätze deshalb mit vielen Serien deutlich besser abgesichert vor als die kanadischen.
+
+# ITRDB-Chronologien
+
+**Was passiert hier?** Aus den Rohmessungen jedes Datensatzes wird eine mittlere Chronologie gebildet, mit derselben Methode wie bei den eigenen Chronologien (gleiche Methode wie in der `pipeline.qmd`). Jede Serie wird mit einem Spline (30 Jahre Wellenlänge, 50 % Frequenz-Cutoff) detrendet, der Alters- und Wachstumstrends entfernt. Die detrendeten Serien werden mit Prewhitening gemittelt. Das ergibt zwei Chronologien: `std` (Standardchronologie) und `res` (Residualchronologie, ohne Autokorrelation).
+
+Zusätzlich wird eine **kombinierte Chronologie AK154_155** gebildet. AK154 (weiße Fichte) und AK155 (schwarze Fichte) stammen aus derselben Studie im Inneren Alaskas. Für die Kombination werden alle Serien beider Datensätze zusammengelegt und gemeinsam detrendet und gemittelt (nicht zwei fertige Chronologien gemittelt). Das vermeidet, dass zwei sehr ähnliche Datensätze als zwei unabhängige Bestätigungen gezählt werden.
+
+```{r}
+baue_chrono <- function(r, name) {
+  rwi <- detrend(r, method = "Spline", nyrs = 30, f = 0.5, verbose = FALSE)
+  crn <- chron(rwi, prewhiten = TRUE)
+  tibble(ITRDB_ID  = name,
+         Jahr      = as.numeric(rownames(crn)),
+         std_itrdb = crn$std,
+         res_itrdb = crn$res,
+         n_itrdb   = crn$samp.depth)
+}
+
+# Kombinierte Datensätze: Serien zusammenlegen (Serienname mit Datensatz-Präfix,
+# damit die Namen eindeutig bleiben)
+rwl_kombi <- purrr::imap(kombi, function(ids, name) {
+  stopifnot(all(ids %in% names(rwl_liste)))
+  lst <- purrr::imap(rwl_liste[ids], function(x, id) {
+    names(x) <- paste0(id, ":", names(x))
+    x
+  })
+  dplR::combine.rwl(lst)
+})
+
+chrono <- purrr::imap_dfr(c(rwl_liste, rwl_kombi), ~ baue_chrono(.x, .y))
+```
+
+```{r}
+#| fig-height: 8
+#| fig-cap: "Standardchronologien der ITRDB-Datensätze ab 1900."
+p <- chrono %>%
+  filter(Jahr >= 1900) %>%
+  ggplot(aes(Jahr, std_itrdb)) +
+  annotate("rect", xmin = 1978, xmax = 2021, ymin = -Inf, ymax = Inf,
+           alpha = 0.15, fill = "orange") +
+  geom_hline(yintercept = 1, colour = "grey50") +
+  geom_line() +
+  facet_wrap(~ ITRDB_ID, ncol = 1) +
+  labs(x = "Jahr", y = "RWI (std)") +
+  theme_minimal()
+
+abb(p, "05_chronologien_itrdb_std", hoehe = 8)
+```
+
+**Was ist zu sehen?** Jede Kurve ist ein Chronologie-Index (RWI), der per Konstruktion um 1 schwankt (graue Linie). Ein Wert über 1 bedeutet ein im Vergleich zum Trend breiteres Jahr, ein Wert unter 1 ein schmaleres. Der langfristige Trend ist durch den Spline entfernt, sichtbar bleiben die kurzfristigen Schwankungen von Jahr zu Jahr. Diese Schwankungen werden später mit den eigenen Chronologien verglichen. Die Kurven der Datensätze mit vielen Serien (AK154, AK155, kombiniert) schwanken weniger stark als die mit wenigen Serien (AK081, CANA501, CANA552). Das ist ein Mittelungseffekt: Mehr Serien dämpfen das Rauschen einzelner Bäume. Die Kurven enden zwischen 2004 und 2013, wie in der Abdeckungsgrafik zu sehen war.
+
+# Eigene Masterchronologien laden
+
+**Was passiert hier?** Die eigenen Masterchronologien der Standorte werden aus der gespeicherten Ergebnisdatei gelesen. Pro Standort werden Standardchronologie, Residualchronologie und Stichprobentiefe übernommen. Die Tabelle zeigt für jeden Standort den abgedeckten Zeitraum und die maximale Serienzahl.
+
+```{r}
+results <- readRDS(pfad_rds)
+
+eigene <- purrr::imap_dfr(results, function(x, site) {
+  if (is.null(x$final)) return(NULL)
+  cr <- x$final$chron
+  tibble(Standort_ID = site,
+         Jahr        = as.numeric(rownames(cr)),
+         std_eigen   = cr$std,
+         res_eigen   = cr$res,
+         n_eigen     = cr$samp.depth)
+})
+
+eigene %>%
+  group_by(Standort_ID) %>%
+  summarise(Von = min(Jahr), Bis = max(Jahr), n_max = max(n_eigen),
+            .groups = "drop") %>%
+  tabelle(name = "03_eigene_chronologien", col.names = c("Standort", "Von", "Bis", "max. Serien"))
+```
+
+**Was ist zu sehen?** Die Tabelle listet alle Standorte, für die eine Masterchronologie vorliegt, mit dem ersten und letzten Jahr und der größten Serienzahl. Standorte mit späterem Beginn (junge Bestände) haben später nur kurze Überlappungen mit den ITRDB-Datensätzen. Das wirkt sich auf die Korrelationen aus (siehe Analyse).
+
+# Zusammenführen über die gemeinsamen Jahre
+
+**Was passiert hier?** Jeder eigene Standort wird mit den ITRDB-Datensätzen gepaart, die ihm in der Tabelle zugeordnet sind. Zusätzlich wird für alle Standorte, denen sowohl AK154 als auch AK155 zugeordnet sind, ein Paar mit der kombinierten Chronologie AK154_155 gebildet. Die Paare werden über die gemeinsamen Jahre verbunden. Es bleiben nur Jahre, in denen sowohl die eigene als auch die ITRDB-Chronologie mindestens `n_min` Serien haben und die Residualwerte vorliegen.
+
+```{r}
+paare_einzel <- d %>%
+  mutate(ITRDB_ID = toupper(ITRDB_ID)) %>%     # gleiche Schreibweise wie names(rwl_liste)
+  distinct(Standort_Buchstabe, Standort_ID, ITRDB_ID, Baumart)
+
+# Jeder ITRDB-Datensatz aus der Tabelle muss auch eingelesen worden sein
+stopifnot(all(paare_einzel$ITRDB_ID %in% chrono$ITRDB_ID))
+
+# Paare mit der kombinierten Chronologie: nur für Standorte, denen alle
+# beteiligten Datensätze zugeordnet sind
+paare_kombi <- purrr::imap_dfr(kombi, function(ids, name) {
+  paare_einzel %>%
+    group_by(Standort_Buchstabe, Standort_ID) %>%
+    filter(all(ids %in% ITRDB_ID)) %>%
+    summarise(.groups = "drop") %>%
+    mutate(ITRDB_ID = name, Baumart = "Picea glauca + Picea mariana")
+})
+
+paare <- bind_rows(mutate(paare_einzel, Variante = "einzeln"),
+                   mutate(paare_kombi,  Variante = "kombiniert"))
+
+vergleich <- paare %>%
+  inner_join(eigene, by = "Standort_ID") %>%
+  inner_join(chrono, by = c("ITRDB_ID", "Jahr")) %>%
+  filter(n_eigen >= n_min, n_itrdb >= n_min,
+         !is.na(res_eigen), !is.na(res_itrdb))
+```
+
+# Korrelation pro Standort-Paar
+
+**Was passiert hier?** Für jedes Paar werden die Korrelationen über die gemeinsamen Jahre berechnet:
+
+-   `r_res` (Pearson) und `rho_res` (Spearman) für die Residualchronologien. Sie sind das maßgebliche Maß für die Übereinstimmung des Jahr-zu-Jahr-Signals.
+-   `r_std` für die Standardchronologien. Diese sind autokorreliert, deshalb ist `r_std` aufgebläht und wird ohne Signifikanztest angegeben.
+-   `p_res` ist der p-Wert zu `r_res`.
+
+Korrelationen werden nur berechnet, wenn mindestens `min_jahre` gemeinsame Jahre vorliegen, sonst steht NA in der Tabelle. Zu jedem Paar wird außerdem die Lagekategorie aus der Standorttabelle übernommen (bei kombinierten Paaren die des ersten beteiligten Datensatzes). Die Tabelle wird auch als CSV gespeichert.
+
+```{r}
+ergebnis <- vergleich %>%
+  group_by(Standort_Buchstabe, Standort_ID, ITRDB_ID, Baumart, Variante) %>%
+  summarise(
+    n_Jahre = n(),
+    von = min(Jahr), bis = max(Jahr),
+    r_std   = if (n_Jahre >= min_jahre) cor(std_eigen, std_itrdb) else NA_real_,
+    r_res   = if (n_Jahre >= min_jahre) cor(res_eigen, res_itrdb) else NA_real_,
+    rho_res = if (n_Jahre >= min_jahre)
+                cor(res_eigen, res_itrdb, method = "spearman") else NA_real_,
+    p_res   = if (n_Jahre >= min_jahre)
+                cor.test(res_eigen, res_itrdb)$p.value else NA_real_,
+    .groups = "drop")
+
+# Lagekategorie je Standort und ITRDB-Datensatz; für kombinierte Paare die des
+# ersten beteiligten Datensatzes
+klasse <- d %>%
+  mutate(ITRDB_ID = toupper(ITRDB_ID)) %>%
+  distinct(Standort_Buchstabe, ITRDB_ID, Klasse)
+
+klasse_kombi <- purrr::imap_dfr(kombi, function(ids, name) {
+  klasse %>%
+    filter(ITRDB_ID %in% ids) %>%
+    group_by(Standort_Buchstabe) %>%
+    summarise(Klasse = first(Klasse), .groups = "drop") %>%
+    mutate(ITRDB_ID = name)
+})
+
+ergebnis <- ergebnis %>%
+  left_join(bind_rows(klasse, klasse_kombi),
+            by = c("Standort_Buchstabe", "ITRDB_ID")) %>%
+  arrange(Standort_Buchstabe, ITRDB_ID)
+
+ergebnis_tab <- ergebnis %>%
+  mutate(Standort = paste0(Standort_Buchstabe, " (", Standort_ID, ")"),
+         Art      = if_else(Variante == "kombiniert", "beide",
+                            sub("^Picea ", "", Baumart)),
+         Zeitraum = paste0(von, "–", bis),
+         p        = format.pval(p_res, digits = 2, eps = 0.001)) %>%
+  select(Standort, ITRDB_ID, Art, n_Jahre, Zeitraum, r_std, r_res, rho_res, p)
+
+tabelle(ergebnis_tab, name = "04_korrelation_je_paar", digits = 2,
+             col.names = c("Standort", "ITRDB", "Art (ITRDB)", "Jahre", "Zeitraum",
+                           "r (std)", "r (res)", "rho (res)", "p (res)"))
+
+write.csv(ergebnis, pfad_out, row.names = FALSE)
+```
+
+**Was ist zu sehen?** Jede Zeile ist ein Paar aus eigenem Standort und ITRDB-Datensatz. „Jahre“ und „Zeitraum“ zeigen, wie lang die gemeinsame Überlappung ist, daneben stehen die Korrelationen. Zeilen mit dem Eintrag AK154_155 sind die Vergleiche mit der kombinierten Chronologie, sie stehen unter den Zeilen der beiden Einzeldatensätze desselben Standorts. Paare mit zu kurzer Überlappung haben NA. Positive Werte bedeuten, dass breite und schmale Jahre in beiden Chronologien zusammenfallen. Werte nahe 0 bedeuten, dass kein gemeinsames Signal erkennbar ist. Die Bewertung der Zahlen folgt im Analyseblock.
+
+# Übersicht der Korrelationen
+
+**Was passiert hier?** Alle berechneten Residualkorrelationen werden in einer Grafik zusammengefasst. Die Paare sind nach `r_res` sortiert. Die Farbe zeigt die Lagekategorie, die Punktgröße die Länge der Überlappung, gefüllte Punkte sind bei p kleiner als 0,05 signifikant (ohne Korrektur für multiples Testen).
+
+```{r}
+#| fig-height: 7
+#| fig-cap: "Residualkorrelation (r_res) je Paar, sortiert; Größe = gemeinsame Jahre."
+p <- ergebnis %>%
+  filter(!is.na(r_res)) %>%
+  mutate(Paar = paste0(Standort_Buchstabe, " vs. ", ITRDB_ID),
+         signifikant = p_res < 0.05) %>%
+  ggplot(aes(r_res, reorder(Paar, r_res),
+             colour = Klasse, shape = signifikant, size = n_Jahre)) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_point() +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1)) +
+  scale_colour_discrete(na.value = "grey40") +
+  labs(x = "r (Residualchronologien)", y = NULL,
+       colour = "Lage", shape = "p kleiner 0,05", size = "Gemeinsame Jahre") +
+  theme_minimal()
+
+abb(p, "06_korrelation_uebersicht", hoehe = 7)
+```
+
+**Was ist zu sehen?** Jede Zeile ist ein Paar. Je weiter rechts ein Punkt liegt, desto besser stimmen eigene und ITRDB-Chronologie überein. Die senkrechte Linie bei 0 markiert „kein Zusammenhang“. Große, gefüllte Punkte sind belastbar (lange Überlappung, signifikant), kleine oder offene Punkte sind unsicher, weil sie auf wenigen gemeinsamen Jahren beruhen oder nicht signifikant sind. Die Farben zeigen, ob die gute oder schlechte Übereinstimmung mit der Lagekategorie zusammenhängt.
+
+# Kurven im Vergleich
+
+**Was passiert hier?** Für jeden Standort werden eigene und ITRDB-Residualchronologie in einem Panel übereinandergelegt. Beide Kurven werden über die gemeinsamen Jahre z-standardisiert (Mittelwert 0, Standardabweichung 1), damit unterschiedliche Amplituden die Sichtprüfung nicht stören. Für Standorte mit kombinierter Chronologie wird nur diese gezeigt, sodass es genau ein Panel je Standort gibt.
+
+```{r}
+#| fig-height: 8
+#| fig-cap: "Eigene und ITRDB-Residualchronologie je Standort (z-standardisiert)."
+p <- vergleich %>%
+  filter(!ITRDB_ID %in% unlist(kombi)) %>%      # Einzeldatensätze der kombinierten weglassen
+  group_by(Standort_ID, ITRDB_ID) %>%
+  mutate(`Eigene Chronologie` = as.numeric(scale(res_eigen)),
+         `ITRDB`              = as.numeric(scale(res_itrdb))) %>%
+  ungroup() %>%
+  pivot_longer(c(`Eigene Chronologie`, `ITRDB`),
+               names_to = "Quelle", values_to = "z") %>%
+  ggplot(aes(Jahr, z, colour = Quelle)) +
+  geom_line() +
+  facet_wrap(~ paste(Standort_Buchstabe, Standort_ID, "vs.", ITRDB_ID), ncol = 2) +
+  labs(x = "Jahr", y = "z-Wert (Residualchronologie)") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+abb(p, "07_kurvenvergleich", hoehe = 8)
+```
+
+**Was ist zu sehen?** Jedes Panel zeigt die beiden Kurven eines Standorts über die gemeinsamen Jahre. Je enger beide Kurven zusammen auf und ab laufen, desto höher ist die Korrelation. Das Panel zeigt auch, welche Jahre die Übereinstimmung tragen (gemeinsame Spitzen und Täler) und ob einzelne Jahre abweichen, besonders am Anfang oder Ende, wo die Stichprobentiefe der eigenen Chronologie oft gering ist. Panels mit kurzer Kurve gehören zu Standorten mit kurzer Überlappung. Bei diesen sind Korrelation und Signifikanz weniger aussagekräftig.
+
+# Analyse der Ergebnisse
+
+**Was passiert hier?** Der folgende Abschnitt wertet die Korrelationstabelle aus. Alle Zahlen im Text werden direkt aus den Ergebnissen berechnet, sodass sie sich bei geänderten Parametern (z. B. `n_min`, `min_jahre`) automatisch aktualisieren. Ausgewertet werden zunächst die Paare mit den einzelnen ITRDB-Datensätzen. Die kombinierte Chronologie wird gesondert verglichen.
+
+```{r}
+#| echo: false
+fmt <- function(x, d = 2) format(round(x, d), nsmall = d, decimal.mark = ",")
+
+erg  <- ergebnis %>% filter(!is.na(r_res))
+einz <- erg %>% filter(Variante == "einzeln")
+kom  <- erg %>% filter(Variante == "kombiniert")
+
+n_alle   <- nrow(filter(ergebnis, Variante == "einzeln"))
+n_paare  <- nrow(einz)
+n_sig    <- sum(einz$p_res < 0.05)
+n_neg    <- sum(einz$r_res < 0)
+n_gr_std <- sum(einz$r_res > einz$r_std)
+max_diff <- max(abs(einz$rho_res - einz$r_res))
+
+klasse_tab <- einz %>%
+  group_by(Klasse) %>%
+  summarise(Paare = n(), Median = median(r_res),
+            Minimum = min(r_res), Maximum = max(r_res), .groups = "drop") %>%
+  arrange(factor(Klasse, levels = c("NAH", "REGIONAL", "FERN")))
+
+med_k <- function(k) {
+  i <- which(klasse_tab$Klasse == k)
+  if (length(i) == 0) NA_real_ else klasse_tab$Median[i[1]]
+}
+abnahme <- isTRUE(med_k("NAH") > med_k("REGIONAL") &&
+                  med_k("REGIONAL") > med_k("FERN"))
+
+schwach     <- einz %>% filter(r_res < 0.2)
+schwach_txt <- if (nrow(schwach) == 0) "keine" else
+  paste0(schwach$Standort_Buchstabe, " (", schwach$ITRDB_ID, ", ",
+         schwach$Klasse, ")", collapse = ", ")
+
+kurz <- ergebnis %>% filter(Variante == "einzeln", n_Jahre < 40)
+
+vgl_kombi <- ergebnis %>%
+  filter(ITRDB_ID %in% c(unlist(kombi), names(kombi))) %>%
+  select(Standort_Buchstabe, ITRDB_ID, r_res) %>%
+  pivot_wider(id_cols = Standort_Buchstabe, names_from = ITRDB_ID,
+              values_from = r_res, values_fn = first)
+vgl_kombi <- vgl_kombi %>%
+  select(Standort_Buchstabe, AK154, AK155, AK154_155) %>%
+  mutate(Mittel_einzeln = (AK154 + AK155) / 2)
+n_vgl      <- sum(!is.na(vgl_kombi$AK154_155))
+n_hoeher   <- sum(vgl_kombi$AK154_155 > vgl_kombi$Mittel_einzeln, na.rm = TRUE)
+```
+
+## Gesamtbild
+
+**Was passiert hier?** Es werden die Residualkorrelationen aller Paare mit einzelnen ITRDB-Datensätzen zusammengefasst.
+
+Von `r n_alle` Paaren konnten `r n_paare` ausgewertet werden (mindestens `r min_jahre` gemeinsame Jahre). Der Median von `r_res` liegt bei `r fmt(median(einz$r_res))`, die Werte reichen von `r fmt(min(einz$r_res))` bis `r fmt(max(einz$r_res))`. `r n_sig` der `r n_paare` Paare sind bei einem Niveau von 0,05 signifikant (ohne Korrektur für multiples Testen), `r n_neg` Paare haben ein negatives Vorzeichen. `r if (n_sig > n_paare / 2) "Die Mehrzahl der Paare zeigt also eine statistisch erkennbare positive Übereinstimmung der Jahr-zu-Jahr-Schwankungen." else "Nur eine Minderheit der Paare zeigt eine statistisch erkennbare Übereinstimmung."`
+
+Beim Vergleich von `r_std` und `r_res` ist `r_res` in `r n_gr_std` von `r n_paare` Paaren höher. Pearson und Spearman weichen höchstens um `r fmt(max_diff)` voneinander ab. Eine so geringe Abweichung spricht dagegen, dass einzelne Ausreißerjahre die Korrelationen bestimmen.
+
+## Einfluss der räumlichen Lage
+
+**Was passiert hier?** Die Paare werden nach der Lagekategorie aus der Standorttabelle (NAH, REGIONAL, FERN) gruppiert und je Gruppe Median, Minimum und Maximum von `r_res` berechnet. Es wird angenommen, dass die Kategorie die räumliche Nähe des Standorts zum ITRDB-Datensatz beschreibt.
+
+```{r}
+#| echo: false
+tabelle(klasse_tab, name = "05_korrelation_nach_lage", digits = 2,
+             col.names = c("Lage", "Paare", "Median r (res)", "Min", "Max"))
+```
+
+Der Median von `r_res` beträgt bei NAH `r fmt(med_k("NAH"))`, bei REGIONAL `r fmt(med_k("REGIONAL"))` und bei FERN `r fmt(med_k("FERN"))`. `r if (abnahme) "Die Übereinstimmung nimmt also mit zunehmender Entfernung durchgehend ab. Das ist das erwartete Muster: Das regionale Klimasignal wird mit der Distanz schwächer, und das Ergebnis spricht dafür, dass die Chronologien tatsächlich ein räumlich kohärentes Wachstumssignal enthalten." else "Ein durchgehender Rückgang der Übereinstimmung mit der Entfernung ist in diesem Lauf nicht zu erkennen."` Zu beachten ist, dass die Gruppen nur wenige Paare enthalten, die Mediane also eher eine Tendenz als eine gesicherte Aussage sind.
+
+## Schwache Übereinstimmungen
+
+**Was passiert hier?** Es werden die Paare herausgesucht, deren Residualkorrelation unter 0,2 liegt.
+
+Eine geringe Korrelation (`r_res` kleiner als 0,2) haben: `r schwach_txt`. Bei weit entfernten Paaren ist ein schwaches Signal kein Hinweis auf ein Qualitätsproblem der eigenen Chronologie. Es bedeutet nur, dass der Vergleichsdatensatz für diesen Standort regional nicht repräsentativ ist.
+
+## Kurze Überlappungen
+
+**Was passiert hier?** Es werden alle Paare aufgelistet, deren gemeinsame Überlappung weniger als 40 Jahre beträgt.
+
+```{r}
+#| echo: false
+kurz %>%
+  mutate(Standort  = paste0(Standort_Buchstabe, " (", Standort_ID, ")"),
+         Zeitraum  = paste0(von, "–", bis),
+         p         = format.pval(p_res, digits = 2, eps = 0.001)) %>%
+  select(Standort, ITRDB_ID, n_Jahre, Zeitraum, r_res, p) %>%
+  tabelle(name = "06_kurze_ueberlappungen", digits = 2,
+               col.names = c("Standort", "ITRDB", "Jahre", "Zeitraum",
+                             "r (res)", "p (res)"))
+```
+
+`r nrow(kurz)` Paare haben weniger als 40 gemeinsame Jahre. Bei so wenigen Jahren hat der Signifikanztest wenig Aussagekraft. Ein mittlerer Korrelationswert wie 0,35 ist bei 20 Jahren noch nicht signifikant, bei 40 Jahren schon. Eine fehlende Signifikanz ist hier deshalb **kein** Beleg für eine schlechte Übereinstimmung, sondern eine Folge der kurzen Überlappung. Paare unter `r min_jahre` gemeinsamen Jahren erhalten gar keine Korrelation (NA) und gelten als nicht auswertbar.
+
+## Einzeldatensätze gegen kombinierte Chronologie
+
+**Was passiert hier?** Für Standorte, denen sowohl AK154 als auch AK155 zugeordnet sind, werden die drei Residualkorrelationen nebeneinandergestellt: mit AK154, mit AK155 und mit der aus beiden gebildeten Chronologie AK154_155.
+
+```{r}
+#| echo: false
+vgl_kombi %>%
+  tabelle(name = "07_einzel_vs_kombiniert", digits = 2,
+               col.names = c("Standort", "AK154", "AK155", "AK154_155",
+                             "Mittel der beiden"))
+```
+
+AK154 und AK155 stammen aus derselben Studie und derselben Region. Ihre Chronologien sind sich sehr ähnlich, die beiden Einzelvergleiche sind deshalb keine unabhängigen Bestätigungen. Die kombinierte Chronologie liegt bei `r n_hoeher` von `r n_vgl` Standorten über dem Mittel der beiden Einzelwerte. Die Unterschiede zwischen glauca (AK154) und mariana (AK155) sollten nicht als Arteffekt gedeutet werden, weil die Standortchronologien nicht nach Art getrennt sind. Für Aussagen zur Region ist die kombinierte Chronologie geeigneter.
+
+## Grenzen der Auswertung
+
+**Was passiert hier?** Hier werden methodische Einschränkungen zusammengestellt, die bei der Interpretation der Zahlen zu beachten sind.
+
+-   **Mehrfachverwendung von Datensätzen:** Der Datensatz AK081 dient als Vergleich für mehrere eigene Standorte, die Paare sind also nicht unabhängig. Das gilt ebenso für AK154 und AK155.
+-   **Multiples Testen:** Es werden viele Paare getestet, die p-Werte sind nicht korrigiert und deshalb eher optimistisch. Sie sollten beschreibend, nicht als strenger Nachweis verwendet werden.
+-   **Autokorrelation:** Auch bei den Residualchronologien kann eine Restautokorrelation bleiben, die effektive Zahl unabhängiger Jahre ist dann kleiner als die Zahl der Jahre.
+-   **Stichprobentiefe:** Am Anfang und Ende der Chronologien ist die Serienzahl gering (nur `n_min` Serien nötig), dort sind einzelne Jahre unsicher.
+-   **Zielzeitraum:** Alle ITRDB-Datensätze enden vor 2021, der Vergleich deckt also nicht den gesamten Zielzeitraum der eigenen Daten ab.
+
+## Fazit
+
+`r if (n_sig > n_paare / 2) "Die Mehrzahl der Standorte stimmt in ihrem Jahr-zu-Jahr-Signal signifikant mit mindestens einem ITRDB-Datensatz überein." else "Nur wenige Standorte stimmen signifikant mit einem ITRDB-Datensatz überein."` Der Median von `r_res` liegt bei `r fmt(median(einz$r_res))`. `r if (abnahme) "Die Übereinstimmung fällt mit der Entfernung ab, wie es für ein regionales Klimasignal zu erwarten ist." else ""` Schwache Werte treten vor allem bei weit entfernten Paaren und bei Paaren mit sehr kurzer Überlappung auf. Sie sind kein Beleg gegen die eigenen Chronologien.
+
+# Abbildungen mit englischer Beschriftung für die Masterarbeit
+
+**Was passiert hier?** Die Abbildungen für die Masterarbeit werden noch einmal mit englischer Beschriftung und ohne Titel gespeichert (die Bildunterschriften stehen in der LaTeX-Datei). Sie landen in `Abbildungen/latex abb/`, einem Ordner, den die Masterarbeit (`\graphicspath`) bereits durchsucht. Die Abbildungen erscheinen nicht im Dokument; die deutschen Versionen oben bleiben unverändert.
+
+```{r}
+#| results: hide
+pfad_latex <- file.path(pfad_abb, "latex abb")
+dir.create(pfad_latex, showWarnings = FALSE, recursive = TRUE)
+
+abb_en <- function(p, name, breite = 7, hoehe = 4.5) {
+  ggsave(file.path(pfad_latex, paste0(name, ".png")), plot = p,
+         width = breite, height = hoehe, units = "in", dpi = 300, bg = "white")
+  invisible(p)
+}
+fix_id <- function(x) sub("AK154_155", "AK154+155", x, fixed = TRUE)
+lab_klasse <- c(NAH = "near", REGIONAL = "regional", FERN = "distant")
+
+# 1) Übersicht der Korrelationen
+p_en <- ergebnis %>%
+  filter(!is.na(r_res)) %>%
+  mutate(Paar = paste0(Standort_ID, " vs. ", fix_id(ITRDB_ID)),
+         signifikant = p_res < 0.05,
+         Lage = factor(unname(lab_klasse[Klasse]),
+                       levels = c("near", "regional", "distant"))) %>%
+  ggplot(aes(r_res, reorder(Paar, r_res),
+             colour = Lage, shape = signifikant, size = n_Jahre)) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_point() +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1),
+                     labels = c(`TRUE` = "yes", `FALSE` = "no")) +
+  scale_colour_manual(values = c(near = "#1b9e77", regional = "#7570b3",
+                                 distant = "#d95f02"),
+                      na.value = "grey40", drop = FALSE) +
+  labs(x = "Correlation of residual chronologies (r)", y = NULL,
+       colour = "Distance class", shape = "p < 0.05", size = "Common years") +
+  theme_minimal()
+abb_en(p_en, "itrdb-correlation-overview", hoehe = 6)
+
+# 2) Kurvenvergleich je Standort
+p_en <- vergleich %>%
+  filter(!ITRDB_ID %in% unlist(kombi)) %>%
+  mutate(ITRDB_lab = fix_id(ITRDB_ID)) %>%
+  group_by(Standort_ID, ITRDB_lab) %>%
+  mutate(`This study` = as.numeric(scale(res_eigen)),
+         `ITRDB`      = as.numeric(scale(res_itrdb))) %>%
+  ungroup() %>%
+  pivot_longer(c(`This study`, `ITRDB`), names_to = "Source", values_to = "z") %>%
+  ggplot(aes(Jahr, z, colour = Source)) +
+  geom_line(linewidth = 0.4) +
+  facet_wrap(~ paste(Standort_ID, "vs.", ITRDB_lab), ncol = 2) +
+  labs(x = "Year", y = "z-score of residual chronology", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+abb_en(p_en, "itrdb-curve-comparison", hoehe = 8)
+
+# 3) Zeitliche Abdeckung (Anhang)
+p_en <- d %>%
+  mutate(ITRDB_ID = toupper(ITRDB_ID)) %>%
+  distinct(ITRDB_ID, Baumart, Erstes_Messjahr, Letztes_Messjahr) %>%
+  mutate(Label = paste(ITRDB_ID, sub("Picea ", "P. ", Baumart))) %>%
+  ggplot(aes(y = reorder(Label, Erstes_Messjahr))) +
+  annotate("rect", xmin = 1978, xmax = 2021, ymin = -Inf, ymax = Inf,
+           alpha = 0.15, fill = "orange") +
+  geom_segment(aes(x = Erstes_Messjahr, xend = Letztes_Messjahr, yend = Label),
+               linewidth = 4, colour = "darkgreen") +
+  labs(x = "Year", y = NULL) +
+  theme_minimal()
+abb_en(p_en, "itrdb-temporal-coverage", hoehe = 3.2)
+
+# 4) Stichprobentiefe (Anhang)
+p_en <- ggplot(tiefe, aes(Jahr, n, colour = Datensatz)) +
+  annotate("rect", xmin = 1978, xmax = 2021, ymin = -Inf, ymax = Inf,
+           alpha = 0.15, fill = "orange") +
+  geom_line() +
+  labs(x = "Year", y = "Number of series", colour = "Dataset") +
+  theme_minimal()
+abb_en(p_en, "itrdb-sample-depth", hoehe = 4)
+
+# 5) Standardchronologien der ITRDB-Datensätze (Anhang)
+p_en <- chrono %>%
+  filter(Jahr >= 1900) %>%
+  mutate(ITRDB_lab = fix_id(ITRDB_ID)) %>%
+  ggplot(aes(Jahr, std_itrdb)) +
+  annotate("rect", xmin = 1978, xmax = 2021, ymin = -Inf, ymax = Inf,
+           alpha = 0.15, fill = "orange") +
+  geom_hline(yintercept = 1, colour = "grey50") +
+  geom_line() +
+  facet_wrap(~ ITRDB_lab, ncol = 1) +
+  labs(x = "Year", y = "Ring-width index (standard chronology)") +
+  theme_minimal()
+abb_en(p_en, "itrdb-chronologies-std", hoehe = 8)
+```

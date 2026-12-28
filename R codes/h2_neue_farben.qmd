@@ -1,0 +1,1373 @@
+---
+title: "Hypothese 2 – Saisonale Niederschlag–RWI-Beziehungen"
+subtitle: "Standortspezifische Korrelationen, Block-Bootstrap und Vergleich von Vegetationszonen"
+author: ""
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  out.width = "90%"
+)
+```
+
+# Datengrundlage und Zielsetzung
+
+In dieser Analyse wird untersucht, ob der Zusammenhang zwischen jährlichem radialem Wachstum (Ring-Width Index, RWI) und saisonalem Niederschlag zwischen borealen und tundranahen Standorten variiert. Der RWI des Ringjahres $t$ wird dabei mit klimatischen Bedingungen vor und während der Wachstumsperiode verknüpft.
+
+Das Ringjahr $t$ entspricht dem Kalenderjahr, dem der gemessene Jahrring zugeordnet ist. Klimadaten aus dem Vorjahr werden dem Ringjahr zugeordnet, insofern sie biologisch plausibel die Überwinterung, Bodenspeicher oder die Vorbereitung der folgenden Vegetationsperiode beeinflussen können.
+
+```{r}
+#| label: packages
+
+# core data wrangling
+library(dplyr)
+library(tidyr)
+library(purrr)
+
+# bootstrap + meta-analytic model
+library(boot)
+library(metafor)
+
+# plotting and export
+library(ggplot2)
+library(readr)
+
+set.seed(123)
+
+h1_results_file <-
+  "D:/Thesis Results structured/statistische Verfahren/H1_results_for_H2.RData"
+
+output_dir <-
+  "D:/Thesis Results structured/Tabellen/H2_saisonaler_Niederschlag"
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Figure folder and a helper that saves a plot (ggplot2 via print()) as
+# PNG (300 dpi) and PDF
+fig_dir <- "D:/Thesis Results structured/Abbildungen"
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+# plot_fun: a function without arguments that draws the plot.
+save_figure <- function(name, plot_fun, width = 7, height = 4.5, dpi = 300) {
+  png_file <- file.path(fig_dir, paste0(name, ".png"))
+  pdf_file <- file.path(fig_dir, paste0(name, ".pdf"))
+
+  png(png_file, width = width, height = height, units = "in", res = dpi)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  pdf(pdf_file, width = width, height = height)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  invisible(c(png_file, pdf_file))
+}
+
+# Colours and symbols for forest type, same as in the site map:
+# boreal = dark orange circle, tundra = bright yellow triangle (lines stay black).
+eco_cols   <- c(Boreal = "#D95F02", Tundra = "#FFE600")
+eco_shapes <- c(Boreal = 21, Tundra = 24)
+
+if (!file.exists(h1_results_file)) {
+  stop(
+    paste(
+      "The H1 file was not found:",
+      h1_results_file,
+      "Please run H1 first or adjust the path."
+    )
+  )
+}
+
+load(h1_results_file)
+
+required_objects <- c("h1_master", "site_info", "climate_h2")
+
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1))
+]
+
+if (length(missing_objects) > 0) {
+  stop(
+    paste(
+      "After loading, the following objects are missing:",
+      paste(missing_objects, collapse = ", ")
+    )
+  )
+}
+
+required_columns <- c(
+  "site",
+  "forest_type",
+  "year",
+  "month",
+  "RWI",
+  "precip"
+)
+
+missing_columns <- required_columns[
+  !required_columns %in% names(h1_master)
+]
+
+if (length(missing_columns) > 0) {
+  stop(
+    paste(
+      "The following columns are missing in h1_master:",
+      paste(missing_columns, collapse = ", ")
+    )
+  )
+}
+
+cat("=== H1 DATA LOADED ===\n")
+cat("Period:", range(h1_master$year, na.rm = TRUE), "\n")
+cat("Sites:", n_distinct(h1_master$site), "\n")
+cat("Rows:", nrow(h1_master), "\n")
+```
+
+# Zeitfenster und Ringjahr
+
+Die saisonalen Niederschlagssummen werden für jedes Ringjahr $t$ gebildet. Die Zeitfenster trennen potenzielle Einflüsse von Vorjahresbedingungen, Überwinterung, Frühjahrsbedingungen und sommerlicher Wasserverfügbarkeit.
+
+$$
+P_{\text{Vorjahresherbst},t} =
+P_{\text{Sep},t-1} +
+P_{\text{Okt},t-1} +
+P_{\text{Nov},t-1}
+$$
+
+$$
+P_{\text{Winter},t} =
+P_{\text{Dez},t-1} +
+P_{\text{Jan},t} +
+P_{\text{Feb},t}
+$$
+
+$$
+P_{\text{Frühling},t} =
+P_{\text{Mär},t} +
+P_{\text{Apr},t} +
+P_{\text{Mai},t}
+$$
+
+$$
+P_{\text{Sommer},t} =
+P_{\text{Jun},t} +
+P_{\text{Jul},t} +
+P_{\text{Aug},t}
+$$
+
+September bis Dezember eines Kalenderjahres werden dem nachfolgenden Ringjahr zugeordnet. Deshalb gehen sowohl der Vorjahresherbst als auch der Dezember im Winterfenster mit dem Index $t-1$ in die Formeln oben ein. Das bedeutet, September bis Dezember des aktuellen Ringjahres werden nicht mit dem RWI desselben Jahres verknüpft, sondern erst mit dem RWI des jeweils folgenden Jahres. Damit Ringjahr 2001 vollständig ausgewertet werden kann, werden entsprechend auch die Klimadaten von September bis Dezember 2000 mit einbezogen.
+
+```{r}
+#| label: define-ring-year
+
+analysis_start <- 2001L
+analysis_end <- 2021L
+
+season_levels <- c(
+  "Previous autumn",
+  "Winter",
+  "Spring",
+  "Summer"
+)
+
+# assign December to the following ring year, then tag each month with
+# its seasonal window
+# Calendar-year precipitation from 2000 on; h1_master cannot be used here,
+# because its Oct-Dec already belong to the previous calendar year
+h2_input <- climate_h2 %>%
+  select(site, year, month, precip) %>%
+  left_join(distinct(h1_master, site, forest_type), by = "site") %>%
+  left_join(distinct(h1_master, site, year, RWI), by = c("site", "year"))
+
+precip_monthly <- h2_input %>%
+  transmute(
+    site = as.character(site),
+    vegetation_zone = as.character(forest_type),
+    year = as.integer(year),
+    month = as.integer(month),
+    RWI = as.numeric(RWI),
+    precip = as.numeric(precip),
+    ring_year = if_else(month %in% c(9L, 10L, 11L, 12L), year + 1L, year),
+    season = case_when(
+      month %in% c(9L, 10L, 11L) ~ "Previous autumn",
+      month %in% c(12L, 1L, 2L) ~ "Winter",
+      month %in% c(3L, 4L, 5L) ~ "Spring",
+      month %in% c(6L, 7L, 8L) ~ "Summer",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  mutate(
+    season = factor(season, levels = season_levels),
+    vegetation_zone = factor(vegetation_zone)
+  )
+
+cat("=== MONTHLY CLIMATE DATA ===\n")
+cat("Rows:", nrow(precip_monthly), "\n")
+cat("Missing precipitation values:", sum(is.na(precip_monthly$precip)), "\n")
+cat("Missing RWI values:", sum(is.na(precip_monthly$RWI)), "\n")
+```
+
+# Datenvalidierung
+
+Vor der Berechnung saisonaler Summen wird geprüft, ob jede Kombination aus Standort, Kalenderjahr und Monat genau einmal vorkommt. Mehrfach vorhandene oder fehlende Monate würden die saisonalen Summen verfälschen.
+
+Zusätzlich wird die Vollständigkeit jedes saisonalen Fensters geprüft. Eine saisonale Summe wird nur berechnet, wenn alle drei vorgesehenen Monatswerte vorhanden sind. Dadurch werden unvollständige Zeitfenster nicht fälschlich als vollständige Niederschlagssummen interpretiert.
+
+```{r}
+#| label: validate-monthly-data
+
+# each site-year-month combination must occur exactly once
+monthly_duplicates <- precip_monthly %>%
+  count(site, year, month, name = "n_records") %>%
+  filter(n_records != 1)
+
+if (nrow(monthly_duplicates) > 0) {
+  print(monthly_duplicates)
+  stop(
+    "At least one site-year-month combination does not occur exactly once."
+  )
+}
+
+invalid_months <- precip_monthly %>%
+  filter(is.na(month) | month < 1L | month > 12L)
+
+if (nrow(invalid_months) > 0) {
+  print(invalid_months)
+  stop("Invalid month values found.")
+}
+
+# RWI must be unique per site and ring year (it is repeated across months
+# in h1_master)
+rwi_yearly <- precip_monthly %>%
+  select(site, vegetation_zone, year, RWI) %>%
+  distinct()
+
+rwi_duplicates <- rwi_yearly %>%
+  count(site, vegetation_zone, year, name = "n_rwi_values") %>%
+  filter(n_rwi_values != 1)
+
+if (nrow(rwi_duplicates) > 0) {
+  print(rwi_duplicates)
+  stop(
+    paste(
+      "RWI is not unique per site and year.",
+      "Check the data structure of h1_master."
+    )
+  )
+}
+
+cat("=== DATA VALIDATION ===\n")
+cat("No duplicate site-year-month combinations found.\n")
+cat("RWI is unique per site and year.\n")
+```
+
+```{r}
+#| label: seasonal-coverage-check
+
+# document exactly which calendar months feed each seasonal window, per
+# site and ring year, before any aggregation happens
+seasonal_coverage <- precip_monthly %>%
+  filter(
+    ring_year >= analysis_start,
+    ring_year <= analysis_end,
+    !is.na(season)
+  ) %>%
+  group_by(site, vegetation_zone, ring_year, season) %>%
+  summarise(
+    n_calendar_months = n(),
+    n_nonmissing_precip = sum(!is.na(precip)),
+    included_months = paste(
+      paste0(year, "-", sprintf("%02d", month)),
+      collapse = ", "
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    expected_months = 3L,
+    season_complete =
+      n_calendar_months == expected_months &
+      n_nonmissing_precip == expected_months
+  ) %>%
+  arrange(site, ring_year, season)
+
+incomplete_seasons <- seasonal_coverage %>%
+  filter(!season_complete)
+
+cat("=== SEASONAL COMPLETENESS ===\n")
+print(
+  seasonal_coverage %>%
+    count(season, season_complete)
+)
+
+cat("\nIncomplete seasonal windows:", nrow(incomplete_seasons), "\n")
+```
+
+# Saisonale Niederschlagssummen
+
+Für vollständige Saisonfenster werden die monatlichen Niederschläge zu saisonalen Summen aggregiert. Die resultierenden Variablen werden anschließend mit dem RWI desselben Ringjahres verbunden.
+
+Die Analyse umfasst nur Ringjahre von 2001 bis 2021. Da Vorjahresbedingungen einbezogen werden, können insbesondere am Beginn des Zeitraums einzelne Herbst- oder Winterfenster unvollständig sein. Diese Beobachtungen werden nachvollziehbar ausgeschlossen.
+
+```{r}
+#| label: seasonal-precipitation
+
+# sum precipitation within each season only if all 3 months are present
+seasonal_precip <- precip_monthly %>%
+  filter(
+    ring_year >= analysis_start,
+    ring_year <= analysis_end,
+    !is.na(season)
+  ) %>%
+  group_by(site, vegetation_zone, ring_year, season) %>%
+  summarise(
+    precip_total = if_else(
+      all(!is.na(precip)) && n() == 3L,
+      sum(precip),
+      NA_real_
+    ),
+    n_months = sum(!is.na(precip)),
+    expected_months = 3L,
+    season_complete = n_months == expected_months & n() == expected_months,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    season = factor(season, levels = season_levels)
+  )
+
+h2_seasonal_data <- seasonal_precip %>%
+  left_join(
+    rwi_yearly %>%
+      rename(ring_year = year),
+    by = c("site", "vegetation_zone", "ring_year")
+  ) %>%
+  filter(
+    season_complete,
+    !is.na(RWI),
+    !is.na(precip_total)
+  ) %>%
+  arrange(site, season, ring_year)
+
+cat("=== SEASONAL ANALYSIS DATA SET ===\n")
+cat("Rows:", nrow(h2_seasonal_data), "\n")
+cat("Sites:", n_distinct(h2_seasonal_data$site), "\n")
+cat("Ring years:", range(h2_seasonal_data$ring_year), "\n")
+
+print(
+  h2_seasonal_data %>%
+    count(vegetation_zone, season)
+)
+
+print(
+  h2_seasonal_data %>%
+    group_by(site, vegetation_zone, season) %>%
+    summarise(
+      n_years = n(),
+      .groups = "drop"
+    ) %>%
+    arrange(site, season)
+)
+```
+
+# Standortspezifische Korrelationen
+
+Für jede Standort-Saison-Kombination wird die Pearson-Korrelation zwischen RWI und der saisonalen Niederschlagssumme berechnet. Diese Korrelationen sind die primären standortspezifischen Effektgrößen.
+
+Die klassischen Pearson-p-Werte werden zusätzlich ausgegeben und mit der Benjamini-Hochberg-Methode über die 52 Standort-Saison-Tests korrigiert. Wegen der kurzen Zeitreihen und möglicher zeitlicher Autokorrelation werden diese p-Werte nur ergänzend interpretiert. Die Hauptbewertung der Unsicherheit erfolgt über Moving-Block-Bootstrap-Konfidenzintervalle.
+
+```{r}
+#| label: site-season-correlations
+
+h2_site_season_correlations <- h2_seasonal_data %>%
+  group_by(site, vegetation_zone, season) %>%
+  summarise(
+    n = sum(complete.cases(RWI, precip_total)),
+    r = cor(RWI, precip_total, use = "complete.obs", method = "pearson"),
+    p_pearson = cor.test(
+      RWI,
+      precip_total,
+      method = "pearson"
+    )$p.value,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    p_fdr_pearson = p.adjust(p_pearson, method = "BH")
+  ) %>%
+  arrange(season, site)
+
+cat("=== SITE-SPECIFIC PEARSON CORRELATIONS ===\n")
+print(h2_site_season_correlations)
+```
+
+# Moving-Block-Bootstrap
+
+Für jede Standort-Saison-Kombination werden 95-%-Perzentilkonfidenzintervalle mittels Moving-Block-Bootstrap geschätzt. Das Blockresampling soll mögliche kurzfristige zeitliche Abhängigkeiten zwischen aufeinanderfolgenden Ringjahren bei der Unsicherheitsschätzung berücksichtigen.
+
+Der Bootstrap wird hier ausschließlich zur Schätzung von Konfidenzintervallen verwendet. Es werden bewusst keine Bootstrap-p-Werte aus der Verteilung der resampleten Korrelationen berechnet, da diese Verteilung keine Nullverteilung der Hypothese $r = 0$ darstellt.
+
+```{r}
+#| label: bootstrap-functions
+
+bootstrap_repetitions <- 5000L
+main_block_length <- 3L
+
+correlation_statistic <- function(data, indices) {
+  d <- data[indices, , drop = FALSE]
+
+  cor(
+    d[, 1],
+    d[, 2],
+    use = "complete.obs",
+    method = "pearson"
+  )
+}
+
+bootstrap_correlation_ci <- function(
+  dat,
+  response_col,
+  climate_col,
+  block_length,
+  R = 5000L
+) {
+  # keep only complete pairs for this site-season combination
+  dat <- dat %>%
+    select(all_of(c(response_col, climate_col))) %>%
+    filter(if_all(everything(), ~ !is.na(.x)))
+
+  if (nrow(dat) < 10L) {
+    return(
+      tibble(
+        r = NA_real_,
+        ci_lower = NA_real_,
+        ci_upper = NA_real_,
+        n = nrow(dat)
+      )
+    )
+  }
+
+  observed_r <- cor(
+    dat[[response_col]],
+    dat[[climate_col]],
+    method = "pearson"
+  )
+
+  # fixed-length block bootstrap preserves short-range temporal
+  # dependence between consecutive ring years
+  boot_object <- boot::tsboot(
+    tseries = as.matrix(dat),
+    statistic = correlation_statistic,
+    R = R,
+    l = block_length,
+    sim = "fixed"
+  )
+
+  bootstrap_values <- boot_object$t[, 1]
+  bootstrap_values <- bootstrap_values[is.finite(bootstrap_values)]
+
+  # percentile CI only - deliberately no bootstrap p-value (see prose above)
+  ci_bounds <- quantile(
+    bootstrap_values,
+    probs = c(0.025, 0.975),
+    na.rm = TRUE,
+    names = FALSE,
+    type = 6
+  )
+
+  tibble(
+    r = observed_r,
+    ci_lower = ci_bounds[1],
+    ci_upper = ci_bounds[2],
+    n = nrow(dat)
+  )
+}
+```
+
+```{r}
+#| label: seasonal-bootstrap
+
+h2_seasonal_bootstrap <- h2_seasonal_data %>%
+  group_by(site, vegetation_zone, season) %>%
+  group_split() %>%
+  map_dfr(function(dat) {
+
+    bootstrap_result <- bootstrap_correlation_ci(
+      dat = dat,
+      response_col = "RWI",
+      climate_col = "precip_total",
+      block_length = main_block_length,
+      R = bootstrap_repetitions
+    )
+
+    bootstrap_result %>%
+      mutate(
+        site = unique(dat$site),
+        vegetation_zone = unique(dat$vegetation_zone),
+        season = unique(dat$season),
+        block_length = main_block_length
+      )
+  }) %>%
+  mutate(
+    season = factor(season, levels = season_levels),
+    ci_excludes_zero = case_when(
+      is.na(ci_lower) | is.na(ci_upper) ~ NA,
+      ci_lower > 0 ~ TRUE,
+      ci_upper < 0 ~ TRUE,
+      TRUE ~ FALSE
+    )
+  ) %>%
+  select(
+    site,
+    vegetation_zone,
+    season,
+    n,
+    r,
+    ci_lower,
+    ci_upper,
+    ci_excludes_zero,
+    block_length
+  ) %>%
+  arrange(season, site)
+
+h2_site_season_results <- h2_site_season_correlations %>%
+  select(
+    site,
+    vegetation_zone,
+    season,
+    n_pearson = n,
+    r_pearson = r,
+    p_pearson,
+    p_fdr_pearson
+  ) %>%
+  left_join(
+    h2_seasonal_bootstrap %>%
+      select(
+        site,
+        vegetation_zone,
+        season,
+        n_bootstrap = n,
+        r_bootstrap = r,
+        ci_lower,
+        ci_upper,
+        ci_excludes_zero,
+        block_length
+      ),
+    by = c("site", "vegetation_zone", "season")
+  ) %>%
+  mutate(
+    r_difference = r_pearson - r_bootstrap
+  ) %>%
+  arrange(season, site)
+
+cat("=== SEASONAL BLOCK BOOTSTRAP RESULTS ===\n")
+print(h2_site_season_results)
+
+# sanity check: the observed r from tsboot must match the plain Pearson r
+if (any(abs(h2_site_season_results$r_difference) > 1e-10, na.rm = TRUE)) {
+  warning(
+    "Pearson r and bootstrap r differ. Please check the data series."
+  )
+}
+```
+
+# Sensitivitätsanalyse der Blocklänge
+
+Die Wahl der Blocklänge kann bei kurzen Zeitreihen die Breite der Bootstrapintervalle beeinflussen. Deshalb werden die Konfidenzintervalle zusätzlich für Blocklängen von zwei, drei und vier Jahren berechnet.
+
+Die Hauptergebnisse gelten als robuster, wenn Richtung und grundsätzliche Interpretation der Konfidenzintervalle über diese plausiblen Blocklängen stabil bleiben.
+
+```{r}
+#| label: bootstrap-sensitivity
+
+block_lengths <- c(2L, 3L, 4L)
+
+h2_bootstrap_sensitivity <- map_dfr(
+  block_lengths,
+  function(current_block_length) {
+
+    h2_seasonal_data %>%
+      group_by(site, vegetation_zone, season) %>%
+      group_split() %>%
+      map_dfr(function(dat) {
+
+        bootstrap_result <- bootstrap_correlation_ci(
+          dat = dat,
+          response_col = "RWI",
+          climate_col = "precip_total",
+          block_length = current_block_length,
+          R = bootstrap_repetitions
+        )
+
+        bootstrap_result %>%
+          mutate(
+            site = unique(dat$site),
+            vegetation_zone = unique(dat$vegetation_zone),
+            season = unique(dat$season),
+            block_length = current_block_length
+          )
+      })
+  }
+) %>%
+  mutate(
+    season = factor(season, levels = season_levels),
+    ci_excludes_zero = case_when(
+      is.na(ci_lower) | is.na(ci_upper) ~ NA,
+      ci_lower > 0 ~ TRUE,
+      ci_upper < 0 ~ TRUE,
+      TRUE ~ FALSE
+    )
+  ) %>%
+  arrange(site, season, block_length)
+
+h2_bootstrap_sensitivity_summary <- h2_bootstrap_sensitivity %>%
+  group_by(site, vegetation_zone, season) %>%
+  summarise(
+    r = first(r),
+    ci_zero_status_stable = n_distinct(ci_excludes_zero, na.rm = TRUE) <= 1,
+    lower_min = min(ci_lower, na.rm = TRUE),
+    upper_max = max(ci_upper, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(season, site)
+
+cat("=== BLOCK LENGTH SENSITIVITY ===\n")
+print(h2_bootstrap_sensitivity_summary)
+
+cat(
+  "\nStable CI decision regarding zero:",
+  sum(h2_bootstrap_sensitivity_summary$ci_zero_status_stable, na.rm = TRUE),
+  "of",
+  nrow(h2_bootstrap_sensitivity_summary),
+  "site-season combinations.\n"
+)
+```
+
+# Vergleich der Vegetationszonen
+
+Die standortspezifischen Korrelationen werden für den Gruppenvergleich mit der Fisher-z-Transformation transformiert. Dadurch werden die Effektgrößen für eine Meta-Regression geeigneter.
+
+Die angenäherte Stichprobenvarianz der Fisher-z-transformierten Korrelation lautet:
+
+$$
+v_i = \frac{1}{n_i - 3}.
+$$
+
+Korrelationen mit längeren vollständigen Zeitreihen werden dadurch präziser gewichtet als Korrelationen mit kürzeren Reihen. Standort wird als zufälliger Effekt modelliert, da jeder Standort vier saisonale Effektgrößen beiträgt.
+
+Die Auswertung prüft Unterschiede zwischen Vegetationszonen, saisonale Unterschiede und die Interaktion zwischen Vegetationszone und Saison.
+
+```{r}
+#| label: meta-regression-data
+
+h2_meta_data <- h2_site_season_results %>%
+  transmute(
+    site = factor(site),
+    vegetation_zone = factor(vegetation_zone),
+    season = factor(season, levels = season_levels),
+    n = n_pearson,
+    r = r_pearson,
+    z = atanh(r_pearson),
+    vi = 1 / (n_pearson - 3)
+  ) %>%
+  filter(
+    !is.na(r),
+    abs(r) < 1,
+    n > 3,
+    is.finite(z),
+    is.finite(vi)
+  )
+
+cat("=== DATA FOR META-REGRESSION ===\n")
+print(
+  h2_meta_data %>%
+    count(vegetation_zone, season)
+)
+
+cat("Number of effect sizes:", nrow(h2_meta_data), "\n")
+cat("Number of sites:", n_distinct(h2_meta_data$site), "\n")
+```
+
+```{r}
+#| label: meta-regression-model
+
+# known sampling variance (vi) + random site intercept separates
+# sampling noise from true between-site heterogeneity
+h2_meta_model <- metafor::rma.mv(
+  yi = z,
+  V = vi,
+  mods = ~ vegetation_zone * season,
+  random = ~ 1 | site,
+  method = "REML",
+  data = h2_meta_data
+)
+
+cat("=== META-REGRESSION: VEGETATION ZONE x SEASON ===\n")
+print(summary(h2_meta_model))
+```
+
+```{r}
+#| label: omnibus-tests
+
+model_matrix_names <- colnames(model.matrix(h2_meta_model))
+
+cat("=== OMNIBUS TESTS ===\n")
+cat("Model matrix columns:\n")
+print(model_matrix_names)
+
+zone_main_cols <- grep("^vegetation_zone[^:]*$", model_matrix_names)
+season_main_cols <- grep("^season[^:]*$", model_matrix_names)
+interaction_cols <- grep(":", model_matrix_names)
+
+stopifnot(
+  "No main-effect columns found for vegetation zone" = length(zone_main_cols) > 0,
+  "No main-effect columns found for season" = length(season_main_cols) > 0,
+  "No interaction columns found" = length(interaction_cols) > 0
+)
+
+# NOTE: metafor >= 5.0 only registers anova.rma (no separate
+# anova.rma.mv anymore). rma.mv objects have class c("rma.mv","rma"),
+# so the unqualified generic anova() dispatches correctly to anova.rma
+# via the class chain. Do NOT call metafor::anova() (not exported) or
+# metafor:::anova.rma.mv() (doesn't exist in metafor >= 5.0).
+overall_zone_test <- anova(
+  h2_meta_model,
+  btt = zone_main_cols
+)
+
+overall_season_test <- anova(
+  h2_meta_model,
+  btt = season_main_cols
+)
+
+overall_interaction_test <- anova(
+  h2_meta_model,
+  btt = interaction_cols
+)
+
+cat("\nVegetation zone:\n")
+print(overall_zone_test)
+
+cat("\nSeason:\n")
+print(overall_season_test)
+
+cat("\nInteraction vegetation zone x season:\n")
+print(overall_interaction_test)
+```
+
+# Geschätzte Gruppenmittelwerte
+
+Aus der Meta-Regression werden geschätzte mittlere Effektgrößen für jede Kombination aus Vegetationszone und Saison abgeleitet. Die Schätzungen erfolgen auf Fisher-z-Skala und werden anschließend mit der Hyperbeltangensfunktion auf die Korrelationsskala zurücktransformiert.
+
+Die dargestellten Werte sind deshalb modellbasierte mittlere standortspezifische Niederschlag–RWI-Korrelationen.
+
+```{r}
+#| label: estimated-marginal-means
+
+prediction_grid <- expand_grid(
+  vegetation_zone = levels(h2_meta_data$vegetation_zone),
+  season = levels(h2_meta_data$season)
+) %>%
+  mutate(
+    vegetation_zone = factor(
+      vegetation_zone,
+      levels = levels(h2_meta_data$vegetation_zone)
+    ),
+    season = factor(
+      season,
+      levels = levels(h2_meta_data$season)
+    )
+  )
+
+X_new <- model.matrix(
+  ~ vegetation_zone * season,
+  data = prediction_grid
+)
+
+predicted_effects <- predict(
+  h2_meta_model,
+  newmods = X_new[, -1, drop = FALSE]
+)
+
+h2_meta_predictions <- prediction_grid %>%
+  mutate(
+    z_estimate = predicted_effects$pred,
+    z_ci_lower = predicted_effects$ci.lb,
+    z_ci_upper = predicted_effects$ci.ub,
+    r_estimate = tanh(z_estimate),
+    r_ci_lower = tanh(z_ci_lower),
+    r_ci_upper = tanh(z_ci_upper)
+  )
+
+cat("=== MODEL-BASED GROUP MEANS ===\n")
+print(h2_meta_predictions)
+```
+
+# Saisonale Kontraste zwischen Vegetationszonen
+
+Für jede Saison wird der Unterschied der modellbasierten Fisher-z-Effektgrößen zwischen den Vegetationszonen berechnet. Die resultierenden p-Werte werden über die vier saisonalen Kontraste mit der Holm-Methode korrigiert.
+
+```{r}
+#| label: seasonal-zone-contrasts
+
+zone_levels <- levels(h2_meta_data$vegetation_zone)
+
+if (length(zone_levels) != 2) {
+  stop(
+    paste(
+      "The seasonal contrast code expects exactly two vegetation zones.",
+      "Found:",
+      paste(zone_levels, collapse = ", ")
+    )
+  )
+}
+
+contrast_results <- map_dfr(
+  levels(h2_meta_data$season),
+  function(current_season) {
+
+    newdata_1 <- tibble(
+      vegetation_zone = factor(zone_levels[1], levels = zone_levels),
+      season = factor(current_season, levels = levels(h2_meta_data$season))
+    )
+
+    newdata_2 <- tibble(
+      vegetation_zone = factor(zone_levels[2], levels = zone_levels),
+      season = factor(current_season, levels = levels(h2_meta_data$season))
+    )
+
+    X1 <- model.matrix(~ vegetation_zone * season, data = newdata_1)
+    X2 <- model.matrix(~ vegetation_zone * season, data = newdata_2)
+
+    # 1 x 8 contrast row (intercept entry is 0)
+    contrast_vector <- X1 - X2
+
+    # linear combination of the model coefficients, computed directly
+    est <- drop(contrast_vector %*% coef(h2_meta_model))
+    se  <- sqrt(drop(contrast_vector %*% vcov(h2_meta_model) %*% t(contrast_vector)))
+    z   <- est / se
+
+    tibble(
+      season     = current_season,
+      contrast   = paste(zone_levels[1], "-", zone_levels[2]),
+      estimate_z = est,
+      se         = se,
+      z_value    = z,
+      p_value    = 2 * pnorm(-abs(z))
+    )
+  }
+) %>%
+  mutate(
+    p_holm = p.adjust(p_value, method = "holm")
+  )
+cat("=== SEASONAL VEGETATION ZONE CONTRASTS ===\n")
+print(contrast_results)
+```
+
+# Ergänzende Ringjahresanalyse
+
+Zusätzlich wird eine Niederschlagssumme von Dezember des Vorjahres bis August des Ringjahres gebildet. Diese Analyse dient ausschließlich der Übersicht über den aggregierten Niederschlagsinput vor und während der Hauptwachstumsperiode.
+
+Sie ersetzt die saisonale Analyse nicht und wird nicht als unabhängige Bestätigung der saisonalen Ergebnisse interpretiert, da sie Winter, Frühling und Sommer zusammenfasst.
+
+$$
+P_{\text{Ringjahr},t} =
+P_{\text{Dez},t-1}
++
+\sum_{m=\text{Jan}}^{\text{Aug}} P_{m,t}
+$$
+
+```{r}
+#| label: ring-year-precipitation
+
+ring_year_precipitation <- precip_monthly %>%
+  filter(
+    ring_year >= analysis_start,
+    ring_year <= analysis_end,
+    month == 12L | month %in% 1:8
+  ) %>%
+  group_by(site, vegetation_zone, ring_year) %>%
+  summarise(
+    n_calendar_months = n(),
+    n_nonmissing_precip = sum(!is.na(precip)),
+    ring_year_precip = if_else(
+      n() == 9L && all(!is.na(precip)),
+      sum(precip),
+      NA_real_
+    ),
+    ring_year_complete =
+      n_calendar_months == 9L &
+      n_nonmissing_precip == 9L,
+    .groups = "drop"
+  ) %>%
+  left_join(
+    rwi_yearly %>%
+      rename(ring_year = year),
+    by = c("site", "vegetation_zone", "ring_year")
+  ) %>%
+  filter(
+    ring_year_complete,
+    !is.na(RWI),
+    !is.na(ring_year_precip)
+  ) %>%
+  arrange(site, ring_year)
+
+cat("=== COMPLETE RING-YEAR PRECIPITATION ===\n")
+print(ring_year_precipitation %>% count(site, vegetation_zone))
+```
+
+```{r}
+#| label: ring-year-correlations
+
+h2_ring_year_correlations <- ring_year_precipitation %>%
+  group_by(site, vegetation_zone) %>%
+  summarise(
+    n = sum(complete.cases(RWI, ring_year_precip)),
+    r = cor(
+      RWI,
+      ring_year_precip,
+      use = "complete.obs",
+      method = "pearson"
+    ),
+    p_pearson = cor.test(
+      RWI,
+      ring_year_precip,
+      method = "pearson"
+    )$p.value,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    p_fdr_pearson = p.adjust(p_pearson, method = "BH")
+  ) %>%
+  arrange(vegetation_zone, site)
+
+h2_ring_year_bootstrap <- ring_year_precipitation %>%
+  group_by(site, vegetation_zone) %>%
+  group_split() %>%
+  map_dfr(function(dat) {
+
+    bootstrap_result <- bootstrap_correlation_ci(
+      dat = dat,
+      response_col = "RWI",
+      climate_col = "ring_year_precip",
+      block_length = main_block_length,
+      R = bootstrap_repetitions
+    )
+
+    bootstrap_result %>%
+      mutate(
+        site = unique(dat$site),
+        vegetation_zone = unique(dat$vegetation_zone),
+        block_length = main_block_length
+      )
+  }) %>%
+  mutate(
+    ci_excludes_zero = case_when(
+      is.na(ci_lower) | is.na(ci_upper) ~ NA,
+      ci_lower > 0 ~ TRUE,
+      ci_upper < 0 ~ TRUE,
+      TRUE ~ FALSE
+    )
+  ) %>%
+  select(
+    site,
+    vegetation_zone,
+    n,
+    r,
+    ci_lower,
+    ci_upper,
+    ci_excludes_zero,
+    block_length
+  ) %>%
+  arrange(vegetation_zone, site)
+
+h2_ring_year_results <- h2_ring_year_correlations %>%
+  rename(
+    n_pearson = n,
+    r_pearson = r
+  ) %>%
+  left_join(
+    h2_ring_year_bootstrap %>%
+      rename(
+        n_bootstrap = n,
+        r_bootstrap = r
+      ),
+    by = c("site", "vegetation_zone")
+  ) %>%
+  arrange(vegetation_zone, site)
+
+cat("=== RING-YEAR PRECIPITATION: RESULTS ===\n")
+print(h2_ring_year_results)
+```
+
+# Abbildungen
+
+Die erste Abbildung zeigt die standortspezifischen saisonalen Korrelationskoeffizienten und ihre 95-%-Moving-Block-Bootstrap-Konfidenzintervalle. Sie macht sichtbar, ob Zusammenhänge über Standorte konsistent oder heterogen sind.
+
+Die zweite Abbildung zeigt modellbasierte Gruppenmittelwerte aus der Meta-Regression. Diese Darstellung dient dem direkten Vergleich zwischen Vegetationszonen und Saisons.
+
+```{r}
+#| label: plot-site-season-results
+#| fig-cap: "Site-specific Pearson correlations between seasonal precipitation and RWI. Error bars show 95% moving-block bootstrap confidence intervals."
+
+h2_site_season_forest_plot <- h2_site_season_results %>%
+  mutate(
+    season = factor(season, levels = season_levels),
+    site = factor(site)
+  ) %>%
+  ggplot(
+    aes(
+      x = r_pearson,
+      y = reorder(site, r_pearson),
+      shape = vegetation_zone
+    )
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5,
+    colour = "grey40"
+  ) +
+  geom_errorbarh(
+    aes(
+      xmin = ci_lower,
+      xmax = ci_upper
+    ),
+    height = 0.15,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    aes(fill = vegetation_zone),
+    size = 2.7,
+    colour = "black",
+    stroke = 0.5
+  ) +
+  scale_fill_manual(values = eco_cols, name = "Vegetation zone") +
+  scale_shape_manual(values = eco_shapes, name = "Vegetation zone") +
+  facet_wrap(
+    ~ season,
+    scales = "free_y"
+  ) +
+  labs(
+    x = "Precipitation-RWI correlation (Pearson r)",
+    y = "Site",
+    shape = "Vegetation zone"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    strip.background = element_blank()
+  )
+
+h2_site_season_forest_plot
+
+save_figure("H2_site_season_correlations_forest_plot",
+            function() print(h2_site_season_forest_plot), width = 10, height = 8)
+```
+
+```{r}
+#| label: plot-meta-predictions
+#| fig-cap: "Model-based mean precipitation-RWI correlations by vegetation zone and season. Points and error bars show back-transformed Fisher z estimates with 95% confidence intervals from the meta-regression."
+
+h2_meta_prediction_plot <- h2_meta_predictions %>%
+  ggplot(
+    aes(
+      x = season,
+      y = r_estimate,
+      group = vegetation_zone,
+      linetype = vegetation_zone
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5,
+    colour = "grey40"
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = r_ci_lower,
+      ymax = r_ci_upper
+    ),
+    width = 0.14,
+    linewidth = 0.6,
+    position = position_dodge(width = 0.15)
+  ) +
+  geom_line(
+    linewidth = 0.8,
+    position = position_dodge(width = 0.15)
+  ) +
+  geom_point(
+    aes(fill = vegetation_zone, shape = vegetation_zone),
+    size = 2.8,
+    colour = "black",
+    stroke = 0.5,
+    position = position_dodge(width = 0.15)
+  ) +
+  scale_fill_manual(values = eco_cols, name = "Vegetation zone") +
+  scale_shape_manual(values = eco_shapes, name = "Vegetation zone") +
+  labs(
+    x = "Seasonal precipitation window",
+    y = "Estimated mean precipitation-RWI correlation (r)",
+    linetype = "Vegetation zone"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "bottom"
+  )
+
+h2_meta_prediction_plot
+
+save_figure("H2_meta_regression_predictions",
+            function() print(h2_meta_prediction_plot), width = 9, height = 5.5)
+```
+
+```{r}
+#| label: plot-ring-year-results
+#| fig-cap: "Site-specific Pearson correlations between ring-year precipitation (December of the previous year to August) and RWI. Error bars show 95% moving-block bootstrap confidence intervals."
+
+h2_ring_year_plot <- h2_ring_year_results %>%
+  ggplot(
+    aes(
+      x = r_pearson,
+      y = reorder(site, r_pearson),
+      shape = vegetation_zone
+    )
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.5,
+    colour = "grey40"
+  ) +
+  geom_errorbarh(
+    aes(
+      xmin = ci_lower,
+      xmax = ci_upper
+    ),
+    height = 0.15,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    aes(fill = vegetation_zone),
+    size = 2.8,
+    colour = "black",
+    stroke = 0.5
+  ) +
+  scale_fill_manual(values = eco_cols, name = "Vegetation zone") +
+  scale_shape_manual(values = eco_shapes, name = "Vegetation zone") +
+  labs(
+    x = "Ring-year precipitation-RWI correlation (Pearson r)",
+    y = "Site",
+    shape = "Vegetation zone"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "bottom"
+  )
+
+h2_ring_year_plot
+
+save_figure("H2_ring_year_precipitation_plot",
+            function() print(h2_ring_year_plot), width = 8, height = 6)
+```
+
+# Kompakte Ausgabe der Hauptergebnisse
+
+Die folgenden Ausgaben fassen die Hauptergebnisse kompakt zusammen.
+
+```{r}
+#| label: report-results
+
+cat("\n========================================\n")
+cat("H2: SEASONAL PRECIPITATION-RWI ANALYSIS\n")
+cat("========================================\n")
+
+cat("\n--- Complete site-season results ---\n")
+print(h2_site_season_results)
+
+cat("\n--- Site-season combinations with bootstrap CI excluding zero ---\n")
+print(
+  h2_site_season_results %>%
+    filter(ci_excludes_zero) %>%
+    select(
+      site,
+      vegetation_zone,
+      season,
+      n_pearson,
+      r_pearson,
+      ci_lower,
+      ci_upper,
+      p_pearson,
+      p_fdr_pearson
+    ) %>%
+    arrange(season, site)
+)
+
+cat("\n--- Meta-regression ---\n")
+print(summary(h2_meta_model))
+
+cat("\n--- Omnibus test: vegetation zone ---\n")
+print(overall_zone_test)
+
+cat("\n--- Omnibus test: season ---\n")
+print(overall_season_test)
+
+cat("\n--- Omnibus test: vegetation zone x season ---\n")
+print(overall_interaction_test)
+
+cat("\n--- Model-based group means ---\n")
+print(h2_meta_predictions)
+
+cat("\n--- Seasonal vegetation zone contrasts ---\n")
+print(contrast_results)
+
+cat("\n========================================\n")
+cat("H2: RING-YEAR PRECIPITATION AS OVERVIEW\n")
+cat("Period: December of the previous year to August of the ring year\n")
+cat("========================================\n")
+
+print(h2_ring_year_results)
+```
+
+# Limitationen
+
+Die Analyse beruht auf standortspezifischen Zeitreihen mit begrenzter Länge. Die Anzahl vollständiger Ringjahre kann zwischen Standorten und Saisons variieren. Deshalb werden Effektgrößen, ihre Konfidenzintervalle und die Konsistenz der Ergebnisse über Standorte stärker gewichtet als isolierte Signifikanzentscheidungen.
+
+Die Benjamini-Hochberg-Korrektur der Pearson-p-Werte läuft global über alle 52 Standort-Saison-Tests; eine nach Saison getrennte Korrektur wurde bewusst nicht gewählt, da die vier saisonalen Fenster als eine gemeinsame Testfamilie zur selben Fragestellung (Niederschlag-RWI-Beziehung) behandelt werden.
+
+Niederschlag stellt zudem keinen direkten Messwert der pflanzenverfügbaren Bodenfeuchte dar. Besonders in kalten borealen oder tundranahen Systemen können Schneebedeckung, Schneeschmelze, Bodentemperatur, aktive Schicht, Verdunstungsnachfrage und Temperatur die Bedeutung von Niederschlag für das radiale Wachstum mitbestimmen.
+
+# Datenexport
+
+Alle zentralen Ergebnisse werden als CSV-Dateien gespeichert, und zwar im Ordner `D:/Thesis Results structured/Tabellen/H2_saisonaler_Niederschlag`. Die Abbildungen (PNG mit 300 dpi und PDF) liegen im Ordner `D:/Thesis Results structured/Abbildungen`. Alle Beschriftungen darin sind auf Englisch. Dadurch bleiben Tabellen, Abbildungen und Berichtsresultate nachvollziehbar reproduzierbar.
+
+```{r}
+#| label: export-results
+
+readr::write_csv(
+  seasonal_coverage,
+  file.path(output_dir, "H2_seasonal_coverage.csv")
+)
+
+readr::write_csv(
+  incomplete_seasons,
+  file.path(output_dir, "H2_incomplete_seasons.csv")
+)
+
+readr::write_csv(
+  h2_seasonal_data,
+  file.path(output_dir, "H2_seasonal_analysis_data.csv")
+)
+
+readr::write_csv(
+  h2_site_season_results,
+  file.path(output_dir, "H2_site_season_correlations_bootstrap.csv")
+)
+
+readr::write_csv(
+  h2_bootstrap_sensitivity,
+  file.path(output_dir, "H2_bootstrap_blocklength_sensitivity.csv")
+)
+
+readr::write_csv(
+  h2_bootstrap_sensitivity_summary,
+  file.path(output_dir, "H2_bootstrap_blocklength_sensitivity_summary.csv")
+)
+
+readr::write_csv(
+  h2_meta_data,
+  file.path(output_dir, "H2_meta_regression_input.csv")
+)
+
+readr::write_csv(
+  h2_meta_predictions,
+  file.path(output_dir, "H2_meta_regression_predictions.csv")
+)
+
+readr::write_csv(
+  contrast_results,
+  file.path(output_dir, "H2_seasonal_zone_contrasts.csv")
+)
+
+readr::write_csv(
+  h2_ring_year_results,
+  file.path(output_dir, "H2_ring_year_precipitation_results.csv")
+)
+
+saveRDS(
+  h2_meta_model,
+  file.path(output_dir, "H2_meta_regression_model.rds")
+)
+
+# Meta-regression: coefficient table, omnibus tests, variance component
+meta_coefficients <- as.data.frame(coef(summary(h2_meta_model)))
+meta_coefficients <- cbind(term = rownames(meta_coefficients), meta_coefficients)
+readr::write_csv(
+  meta_coefficients,
+  file.path(output_dir, "H2_meta_regression_coefficients.csv")
+)
+
+omnibus_table <- bind_rows(
+  tibble(test = "Vegetation zone",
+         QM = overall_zone_test$QM, df = overall_zone_test$m,
+         p_value = overall_zone_test$QMp),
+  tibble(test = "Season",
+         QM = overall_season_test$QM, df = overall_season_test$m,
+         p_value = overall_season_test$QMp),
+  tibble(test = "Vegetation zone x season",
+         QM = overall_interaction_test$QM, df = overall_interaction_test$m,
+         p_value = overall_interaction_test$QMp)
+)
+readr::write_csv(
+  omnibus_table,
+  file.path(output_dir, "H2_meta_regression_omnibus_tests.csv")
+)
+
+variance_table <- tibble(
+  component = "site (random intercept)",
+  sigma2    = h2_meta_model$sigma2,
+  sigma     = sqrt(h2_meta_model$sigma2),
+  n_sites   = h2_meta_model$s.nlevels
+)
+readr::write_csv(
+  variance_table,
+  file.path(output_dir, "H2_meta_regression_variance_components.csv")
+)
+
+writeLines(
+  capture.output(sessionInfo()),
+  con = file.path(output_dir, "H2_session_info.txt")
+)
+
+cat("=== EXPORT FINISHED ===\n")
+cat("Table folder:\n", output_dir, "\n")
+cat("Figure folder:\n", fig_dir, "\n")
+```
+
+```{r}
+print(head(dplyr::arrange(h2_site_season_results, p_fdr_pearson), 3), width = Inf)
+```

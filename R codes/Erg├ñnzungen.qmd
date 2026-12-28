@@ -1,0 +1,515 @@
+---
+title: "Einzel-Responses pro Standort, Nähe zu Fairbanks und ITRDB-Korrelation über die Distanz"
+author: ""
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+# Ziel
+
+Dieses Dokument ergänzt die Analysen zu H1 bis H3 um drei Auswertungen:
+
+1.  Die einzelnen Korrelationen zwischen RWI und Temperatur bzw. Niederschlag werden für jeden Standort dargestellt.
+2.  Für jeden Standort wird die Temperatur-Response geplottet und gegen die Distanz zu Fairbanks aufgetragen.
+3.  Die Korrelation mit den ITRDB-Chronologien wird gegen die Distanz und den Überlapp der gemeinsamen Jahre untersucht.
+
+Die Korrelationen werden wie im Dokument zu H1 berechnet: Pearson-Korrelation zwischen der Standardchronologie (`std`) und der Monatstemperatur (`tmean`) bzw. dem Monatsniederschlag (`precip`), bezogen auf das Wachstumsjahr (Januar bis September des Jahrringjahres, Oktober bis Dezember des Vorjahres), Benjamini-Hochberg-Korrektur über alle Standort × Monat × Variable-Kombinationen einer Periode, Konfidenzintervalle über einen Block-Bootstrap (`boot::tsboot`, Blocklänge 3, Perzentilintervall). Zusätzlich zur Periode 2001–2021 (H1, H2) wird die frühe Periode 1978–1999 (H3) berechnet. Ein Kontrollschritt vergleicht die Werte für 2001–2021 mit den gespeicherten Ergebnissen aus H1.
+
+# 1. Einstellungen und Daten
+
+```{r config}
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(boot)
+
+# PDF output: plain LaTeX tabulars instead of pandoc longtables
+if (knitr::is_latex_output()) options(knitr.table.format = "latex")
+
+# ---- CONFIG ----------------------------------------------------------------
+stat_dir   <- "D:/Thesis Results structured/statistische Verfahren"
+prereq_rda <- file.path(stat_dir, "h3_prerequisites.RData")      # master.list, wetter_liste
+h1_rda     <- file.path(stat_dir, "H1_results_for_H2.RData")     # h1_bootstrap_p (2001-2021)
+itrdb_csv  <- "D:/Thesis Results structured/Tabellen/itrdb_vergleich_korrelationen.csv"
+noaa_dir   <- "D:/Thesis Results structured/Literatur, Infos/itrdb"
+fig_dir    <- "D:/Thesis Results structured/Abbildungen/latex abb"
+tab_dir    <- "D:/Thesis Results structured/Tabellen"
+cache_file <- file.path(tab_dir, "site_responses_cache.rds")
+
+periods    <- list(early = c(1978, 1999), late = c(2001, 2021))
+do_boot    <- TRUE        # block bootstrap CIs (same settings as H1)
+recompute  <- TRUE        # TRUE: recompute instead of reading the cache
+n_boot     <- 2000
+block_len  <- 3
+fairbanks  <- c(lat = 64.838, lon = -147.716)
+near_fb_km <- 250         # sites within this distance count as 'near Fairbanks'
+# -----------------------------------------------------------------------------
+
+for (f in c(prereq_rda, h1_rda)) {
+  if (!file.exists(f)) stop("File not found: ", f, "\nCheck the path in the CONFIG chunk (spaces, commas).")
+}
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(tab_dir, recursive = TRUE, showWarnings = FALSE)
+
+load(prereq_rda)   # master.list, wetter_liste
+load(h1_rda)       # h1_master, h1_bootstrap_results, h1_bootstrap_p, site_info
+stopifnot("master.list or wetter_liste missing in h3_prerequisites.RData" =
+            exists("master.list") && exists("wetter_liste"))
+
+# Great-circle distance in km
+haversine <- function(lat1, lon1, lat2, lon2) {
+  p <- pi / 180
+  a <- sin((lat2 - lat1) * p / 2)^2 +
+       cos(lat1 * p) * cos(lat2 * p) * sin((lon2 - lon1) * p / 2)^2
+  2 * 6371 * asin(sqrt(a))
+}
+
+# Site information from Table 1 of the thesis
+sites_df <- data.frame(
+  site   = c("EN25021","EN22021","EN23619","EN22033","EN22037","EN25027","EN23614",
+             "EN25025","EN24114","EN24124","EN22055","EN25040","EN22063"),
+  letter = LETTERS[1:13],
+  lat    = c(67.948,67.389,66.953,66.934,66.628,65.449,65.446,65.407,65.021,64.769,63.268,63.198,59.969),
+  lon    = c(-149.767,-134.217,-150.404,-136.290,-136.300,-145.476,-148.763,-145.949,
+             -163.699,-163.469,-136.569,-145.636,-127.497),
+  elev   = c(862,62,406,594,701,937,231,973,109,9,522,912,663),
+  forest = c("Tundra","Boreal","Boreal","Boreal","Boreal","Tundra","Boreal","Boreal",
+             "Tundra","Tundra","Boreal","Tundra","Boreal")
+) %>%
+  mutate(id5     = str_extract(site, "\\d{5}"),          # key that also matches "25021"
+         dist_fb = haversine(unname(fairbanks["lat"]), unname(fairbanks["lon"]), lat, lon),
+         near_fb = dist_fb <= near_fb_km) %>%
+  arrange(dist_fb) %>%
+  mutate(site_lab = factor(paste0(site, " (", round(dist_fb), " km)"),
+                           levels = paste0(site, " (", round(dist_fb), " km)")))
+
+miss <- setdiff(sites_df$site, intersect(names(master.list), names(wetter_liste)))
+if (length(miss) > 0) stop("Sites missing in master.list / wetter_liste: ", paste(miss, collapse = ", "))
+```
+
+```{r sites-table}
+sites_df %>%
+  select(site, letter, forest, elev, dist_fb, near_fb) %>%
+  knitr::kable(digits = 0, caption = "Standorte nach Distanz zu Fairbanks (km)")
+```
+
+# 2. Einzelne Response-Werte pro Standort
+
+## Datensatz pro Standort aufbauen
+
+Für jeden Standort werden Standardchronologie und Klimadaten in einer Tabelle mit einer Zeile pro Jahr zusammengeführt (Oktober bis Dezember stammen aus dem Vorjahr) (`tmean_1` bis `tmean_12`, `precip_1` bis `precip_12`, zusätzlich `tmean_JJA`).
+
+```{r site-data}
+build_site_data <- function(site) {
+  ch  <- master.list[[site]]
+  rwi <- data.frame(year = as.numeric(rownames(ch)), RWI = as.numeric(ch$std))
+
+  w <- wetter_liste[[site]] %>%
+    mutate(month = as.integer(month), year = as.numeric(year)) %>%
+    # Oct-Dec are previous-year climate: assign them to the following growth year
+    mutate(year = ifelse(month >= 10, year + 1, year)) %>%
+    select(year, month, tmean, precip) %>%
+    pivot_wider(id_cols = year, names_from = month,
+                values_from = c(tmean, precip), names_sep = "_") %>%
+    mutate(tmean_JJA = (tmean_6 + tmean_7 + tmean_8) / 3)
+
+  inner_join(rwi, w, by = "year") %>% arrange(year)
+}
+site_data <- setNames(lapply(sites_df$site, build_site_data), sites_df$site)
+```
+
+## Korrelation, p-Wert und Bootstrap-Konfidenzintervall
+
+```{r cor-functions}
+cor_one <- function(x, y) {
+  ok <- complete.cases(x, y)
+  x <- x[ok]; y <- y[ok]; n <- length(x)
+  empty <- data.frame(r = NA_real_, p = NA_real_, n = n, lo = NA_real_, hi = NA_real_)
+  if (n < 3 || sd(x) == 0 || sd(y) == 0) return(empty)
+
+  ct <- cor.test(x, y, method = "pearson")
+  ci <- c(NA_real_, NA_real_)
+  if (do_boot && n >= 10) {
+    ci <- tryCatch({
+      bt <- tsboot(cbind(x, y), function(m) cor(m[, 1], m[, 2]),
+                   R = n_boot, l = block_len, sim = "fixed")
+      b  <- boot.ci(bt, type = "perc")
+      c(b$percent[4], b$percent[5])
+    }, error = function(e) c(NA_real_, NA_real_))
+  }
+  data.frame(r = unname(ct$estimate), p = ct$p.value, n = n, lo = ci[1], hi = ci[2])
+}
+```
+
+Die Berechnung dauert mit Bootstrap einige Minuten. Das Ergebnis wird in `cache_file` gespeichert und beim nächsten Rendern geladen (`recompute <- TRUE` erzwingt eine Neuberechnung).
+
+```{r compute-responses}
+vars <- c(paste0("tmean_", 1:12), paste0("precip_", 1:12), "tmean_JJA")
+
+if (file.exists(cache_file) && !recompute) {
+  resp <- readRDS(cache_file)
+} else {
+  set.seed(123)
+  resp <- bind_rows(lapply(sites_df$site, function(s) {
+    bind_rows(lapply(names(periods), function(pn) {
+      pr <- periods[[pn]]
+      d  <- site_data[[s]]
+      d  <- d[d$year >= pr[1] & d$year <= pr[2], ]
+      bind_rows(lapply(vars, function(v) {
+        if (!v %in% names(d)) {
+          return(data.frame(site = s, period = pn, var_id = v,
+                            r = NA_real_, p = NA_real_, n = 0L, lo = NA_real_, hi = NA_real_))
+        }
+        cbind(site = s, period = pn, var_id = v, cor_one(d$RWI, d[[v]]))
+      }))
+    }))
+  }))
+  saveRDS(resp, cache_file)
+}
+
+resp <- resp %>%
+  mutate(variable = ifelse(var_id == "tmean_JJA", "tmean_JJA", str_remove(var_id, "_\\d+$")),
+         month    = as.integer(str_extract(var_id, "\\d+$")),
+         is_month = !is.na(month),
+         period_lab = factor(period, levels = c("early", "late"),
+                             labels = c("1978-1999", "2001-2021"))) %>%
+  group_by(period, is_month) %>%
+  mutate(p_fdr = if (first(is_month)) p.adjust(p, method = "BH") else NA_real_) %>%
+  ungroup() %>%
+  left_join(sites_df %>% select(site, letter, forest, dist_fb, near_fb, site_lab), by = "site")
+
+write.csv(resp %>% select(-site_lab, -is_month),
+          file.path(tab_dir, "site_responses_1978_1999_2001_2021_long.csv"), row.names = FALSE)
+
+resp %>%
+  filter(is_month) %>%
+  mutate(col = paste0(ifelse(variable == "tmean", "T", "P"), sprintf("%02d", month))) %>%
+  select(site, forest, dist_fb, period, col, r) %>%
+  pivot_wider(names_from = col, values_from = r) %>%
+  arrange(dist_fb, period) %>%
+  write.csv(file.path(tab_dir, "site_responses_1978_1999_2001_2021_wide.csv"), row.names = FALSE)
+```
+
+## Kontrolle gegen die Ergebnisse aus H1
+
+Die Korrelationen für 2001–2021 müssen mit H1 übereinstimmen. Der Chunk erkennt die Spaltennamen von `h1_bootstrap_p` selbst und gibt bei Abweichungen eine Diagnose aus. Korrigierte p-Werte und Bootstrap-Grenzen können wegen des Zufallsgenerators leicht abweichen.
+
+```{r check-h1}
+pick <- function(df, options) { hit <- intersect(options, names(df)); if (length(hit)) hit[1] else NA_character_ }
+h1 <- as.data.frame(h1_bootstrap_p)
+cn <- c(site = pick(h1, c("site", "Standort", "Standort_ID")),
+        variable = pick(h1, c("variable", "var", "Variable")),
+        month = pick(h1, c("month", "Monat")),
+        r = pick(h1, c("r", "cor", "correlation")),
+        p_fdr = pick(h1, c("p_fdr", "p_adj", "p_BH")),
+        lo = pick(h1, c("ci_lower", "lo", "lower")),
+        hi = pick(h1, c("ci_upper", "hi", "upper")))
+if (anyNA(cn[c("site", "variable", "month", "r")])) {
+  cat("Columns in h1_bootstrap_p:", paste(names(h1), collapse = ", "), "\n")
+  stop("Could not identify site/variable/month/r in h1_bootstrap_p, adjust the names above.")
+}
+
+h1s <- data.frame(site = as.character(h1[[cn["site"]]]),
+                  variable = as.character(h1[[cn["variable"]]]),
+                  month = as.integer(h1[[cn["month"]]]),
+                  r_h1 = h1[[cn["r"]]],
+                  p_fdr_h1 = if (!is.na(cn["p_fdr"])) h1[[cn["p_fdr"]]] else NA_real_,
+                  lo_h1 = if (!is.na(cn["lo"])) h1[[cn["lo"]]] else NA_real_,
+                  hi_h1 = if (!is.na(cn["hi"])) h1[[cn["hi"]]] else NA_real_)
+
+chk <- resp %>%
+  filter(period == "late", is_month) %>%
+  select(site, variable, month, r, p_fdr, lo, hi) %>%
+  inner_join(h1s, by = c("site", "variable", "month"))
+
+cat("Matched rows:", nrow(chk), "of 312\n")
+if (nrow(chk) == 0) {
+  cat("H1 variable names:", paste(unique(h1s$variable), collapse = ", "), "\n")
+  cat("H1 site names:", paste(head(unique(h1s$site)), collapse = ", "), "\n")
+  stop("No rows matched H1 results: variable or site names differ.")
+}
+cat("Max |r - r_H1|:", signif(max(abs(chk$r - chk$r_h1), na.rm = TRUE), 3), "\n")
+cat("Max |p_fdr - p_fdr_H1|:", signif(max(abs(chk$p_fdr - chk$p_fdr_h1), na.rm = TRUE), 3), "\n")
+cat("Max |CI limit - CI limit H1|:",
+    signif(max(abs(c(chk$lo - chk$lo_h1, chk$hi - chk$hi_h1)), na.rm = TRUE), 3), "\n")
+stopifnot(max(abs(chk$r - chk$r_h1), na.rm = TRUE) < 1e-8)
+```
+
+## Heatmaps der Einzel-Responses
+
+Fett gedruckte Werte sind nach Benjamini-Hochberg-Korrektur signifikant (p \< 0,05). Graue Felder haben zu wenige vollständige Jahre.
+
+```{r heat-function}
+heat <- function(d, title) {
+  d <- d %>% mutate(y = factor(site_lab, levels = rev(levels(site_lab))),
+                    lab_x = factor(month, c(10:12, 1:9),
+                                   c(paste(month.abb[10:12], "(prev.)"), month.abb[1:9])),
+                    face = ifelse(!is.na(p_fdr) & p_fdr < 0.05, "bold", "plain"))
+  ggplot(d, aes(lab_x, y, fill = r)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = ifelse(is.na(r), "", sprintf("%.2f", r)), fontface = face),
+              size = 2.2) +
+    facet_wrap(~ period_lab, ncol = 1) +
+    scale_fill_gradient2(low = "#b2182b", mid = "white", high = "#2166ac", midpoint = 0,
+                         limits = c(-0.8, 0.8), na.value = "grey85",
+                         oob = scales::squish, name = "r") +
+    labs(title = title, x = "Month", y = NULL) +
+    theme_minimal(base_size = 9) +
+    theme(panel.grid = element_blank(), strip.text = element_text(face = "bold"))
+}
+```
+
+```{r heat-temp, fig.width=7, fig.height=9}
+p_heat_t <- heat(resp %>% filter(variable == "tmean"),
+                 "Temperature-growth correlation per site")
+p_heat_t
+ggsave(file.path(fig_dir, "site_response_heatmap_temperature.png"),
+       p_heat_t, width = 18, height = 22, units = "cm", dpi = 300)
+```
+
+```{r heat-precip, fig.width=7, fig.height=9}
+p_heat_p <- heat(resp %>% filter(variable == "precip"),
+                 "Monthly precipitation-growth correlation per site")
+p_heat_p
+ggsave(file.path(fig_dir, "site_response_heatmap_precipitation.png"),
+       p_heat_p, width = 18, height = 22, units = "cm", dpi = 300)
+```
+
+# 3. Responses pro Chronologie und Nähe zu Fairbanks
+
+Die Panels sind nach Distanz zu Fairbanks sortiert, Standorte innerhalb von `near_fb_km` sind grau hinterlegt. Die gepunktete Linie markiert den Juli, das Band das Bootstrap-Konfidenzintervall.
+
+```{r per-site-responses, fig.width=9, fig.height=10}
+d_t <- resp %>% filter(variable == "tmean") %>%
+  mutate(x_pos = ifelse(month >= 10, month - 9, month + 3))   # Oct (prev.) ... Sep
+
+rect_df <- sites_df %>% filter(near_fb) %>%
+  transmute(site_lab, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf)
+
+p_sites <- ggplot(d_t, aes(x_pos, r, colour = period_lab, fill = period_lab, group = period_lab)) +
+  geom_rect(data = rect_df, inherit.aes = FALSE,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), fill = "grey90") +
+  geom_hline(yintercept = 0, colour = "grey50", linewidth = 0.3) +
+  geom_vline(xintercept = 10, linetype = "dotted", colour = "grey30") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15, colour = NA) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 1) +
+  facet_wrap(~ site_lab, ncol = 3) +
+  scale_x_continuous(breaks = c(1, 4, 7, 10), labels = month.abb[c(10, 1, 4, 7)]) +
+  scale_colour_manual(values = c("1978-1999" = "#d95f02", "2001-2021" = "#1b9e77")) +
+  scale_fill_manual(values = c("1978-1999" = "#d95f02", "2001-2021" = "#1b9e77")) +
+  labs(x = "Month (Oct-Dec: previous year)", y = "Correlation r (RWI vs. temperature)", colour = NULL, fill = NULL,
+       caption = paste0("Grey panels: sites within ", near_fb_km,
+                        " km of Fairbanks. Dotted line: July.")) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "top", strip.background = element_blank(),
+        strip.text = element_text(face = "bold", size = 8))
+p_sites
+
+ggsave(file.path(fig_dir, "site_responses_temperature_per_site.png"),
+       p_sites, width = 20, height = 22, units = "cm", dpi = 300)
+```
+
+Die zweite Abbildung trägt die Korrelation im Juli und im Juni–August-Mittel gegen die Distanz zu Fairbanks auf. Mit 13 Standorten ist das nur beschreibend.
+
+```{r july-vs-fairbanks, fig.width=8, fig.height=4}
+d_j <- resp %>%
+  filter(var_id %in% c("tmean_7", "tmean_JJA")) %>%
+  mutate(var_lab = factor(recode(var_id, tmean_7 = "July", tmean_JJA = "June-August mean"),
+                          levels = c("July", "June-August mean")),
+         p_used  = ifelse(is.na(p_fdr), p, p_fdr),
+         sig     = !is.na(p_used) & p_used < 0.05,
+         fill_id = ifelse(sig, as.character(forest), "ns"))
+
+p_july <- ggplot(d_j, aes(dist_fb, r)) +
+  annotate("rect", xmin = -Inf, xmax = near_fb_km, ymin = -Inf, ymax = Inf,
+           fill = "#fddbc7", alpha = 0.5) +
+  geom_hline(yintercept = 0, colour = "grey40", linewidth = 0.4) +
+  geom_vline(xintercept = near_fb_km, linetype = "dashed", colour = "grey40") +
+  geom_errorbar(aes(ymin = lo, ymax = hi, colour = forest),
+                width = 0, linewidth = 0.4, alpha = 0.6) +
+  geom_point(aes(colour = forest, fill = fill_id, shape = forest),
+             size = 3, stroke = 0.9) +
+  geom_text(aes(label = letter), nudge_x = 18, size = 2.8, hjust = 0, show.legend = FALSE) +
+  facet_grid(period_lab ~ var_lab) +
+  scale_colour_manual(values = c(Boreal = "#1b7837", Tundra = "#762a83"), name = "Forest type") +
+  scale_shape_manual(values = c(Boreal = 21, Tundra = 24), name = "Forest type") +
+  scale_fill_manual(values = c(Boreal = "#1b7837", Tundra = "#762a83", ns = "white"),
+                    guide = "none") +
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.06))) +
+  labs(x = "Distance to Fairbanks (km)",
+       y = "Correlation r (RWI vs. temperature)",
+       caption = paste0("Shaded: sites within ", near_fb_km, " km of Fairbanks. ",
+                        "Filled symbols: p < 0.05 (July: BH-adjusted, JJA: nominal). ",
+                        "Bars: 95% bootstrap CI. Letters as in Table 1.")) +
+  theme_classic(base_size = 10) +
+  theme(legend.position = "top",
+        strip.background = element_blank(),
+        strip.text = element_text(face = "bold"),
+        panel.spacing = unit(0.8, "lines"),
+        plot.caption = element_text(size = 7, hjust = 0))
+p_july
+
+ggsave(file.path(fig_dir, "july_jja_response_vs_distance_fairbanks.png"),
+       p_july, width = 20, height = 13, units = "cm", dpi = 300)
+```
+
+Für den Juli gilt der Benjamini-Hochberg-korrigierte p-Wert, für das Sommermittel der nominale.
+
+```{r near-fb-table}
+resp %>%
+  filter(near_fb, var_id %in% c("tmean_7", "tmean_JJA")) %>%
+  mutate(p_used = ifelse(is.na(p_fdr), p, p_fdr)) %>%
+  select(site, forest, dist_fb, period_lab, var_id, r, lo, hi, p_used) %>%
+  arrange(dist_fb, var_id, period_lab) %>%
+  knitr::kable(digits = 2, caption = "Standorte nahe Fairbanks: Korrelation im Juli und im Juni-August-Mittel")
+```
+
+# 4. ITRDB: Korrelation gegen Distanz und Überlapp
+
+Die Koordinaten der ITRDB-Datensätze werden aus den Kopfzeilen der NOAA-Dateien gelesen (`Northernmost_Latitude` usw.). Die Dateien werden im Ordner `noaa_dir` über die ITRDB-ID gesucht (Groß-/Kleinschreibung egal, Dateien mit "noaa" im Namen haben Vorrang). Lässt sich eine Koordinate nicht lesen, wird sie in `itrdb_manual` eingetragen.
+
+```{r itrdb-coords}
+itrdb_ids <- c("AK081", "AK154", "AK155", "CANA501", "CANA552")
+
+# Manual overrides (decimal degrees, west = negative), e.g.
+# itrdb_manual <- data.frame(ITRDB_ID = "AK081", lat_i = 66.0, lon_i = -150.0)
+itrdb_manual <- data.frame(ITRDB_ID = character(), lat_i = numeric(), lon_i = numeric())
+
+find_noaa <- function(id) {
+  f <- list.files(noaa_dir, pattern = paste0("^", id, "[-_.]"), ignore.case = TRUE, full.names = TRUE)
+  if (!length(f)) return(NA_character_)
+  noaa <- f[grepl("noaa", basename(f), ignore.case = TRUE)]
+  if (length(noaa)) noaa[1] else f[1]
+}
+
+read_noaa_coord <- function(path) {
+  if (is.na(path)) return(c(lat = NA_real_, lon = NA_real_))
+  l <- readLines(path, warn = FALSE, n = 500)
+  g <- function(key) {
+    m <- str_match(l, paste0("(?i)", key, "\\s*:\\s*(-?[0-9.]+)"))
+    as.numeric(na.omit(m[, 2])[1])
+  }
+  mean_ok <- function(a, b) { v <- c(a, b); v <- v[is.finite(v)]; if (length(v)) mean(v) else NA_real_ }
+  c(lat = mean_ok(g("Northernmost_Latitude"), g("Southernmost_Latitude")),
+    lon = mean_ok(g("Easternmost_Longitude"),  g("Westernmost_Longitude")))
+}
+
+noaa_paths <- vapply(itrdb_ids, find_noaa, character(1))
+co <- t(vapply(noaa_paths, read_noaa_coord, numeric(2)))
+itrdb_coords <- data.frame(ITRDB_ID = itrdb_ids, lat_i = co[, "lat"], lon_i = co[, "lon"],
+                           file = basename(noaa_paths), row.names = NULL)
+
+for (i in seq_len(nrow(itrdb_manual))) {
+  k <- itrdb_coords$ITRDB_ID == itrdb_manual$ITRDB_ID[i]
+  itrdb_coords$lat_i[k] <- itrdb_manual$lat_i[i]
+  itrdb_coords$lon_i[k] <- itrdb_manual$lon_i[i]
+}
+
+bad <- itrdb_coords$ITRDB_ID[is.na(itrdb_coords$lat_i) | is.na(itrdb_coords$lon_i)]
+if (length(bad)) {
+  print(itrdb_coords)
+  stop("No coordinates for: ", paste(bad, collapse = ", "),
+       ". Fill them in via itrdb_manual (or check noaa_dir: ", noaa_dir, ").")
+}
+itrdb_coords
+```
+
+Der nächste Chunk liest die Paare, berechnet die Distanzen und die Distanzklassen (bis 100 km nah, bis 250 km regional, darüber fern) und vergleicht sie mit der Spalte `Klasse` aus dem ITRDB-Dokument. Danach folgen Rangkorrelationen von r mit Distanz und Überlapp und ein einfaches lineares Modell von r auf log(Distanz) und log(Überlapp). Die Paare sind nicht unabhängig, weil sich mehrere einen Standort oder Datensatz teilen. Die Zahlen sind deshalb nur beschreibend.
+
+```{r itrdb-pairs}
+read_any_csv <- function(f) {
+  x <- read.csv(f, check.names = FALSE)
+  if (ncol(x) == 1) x <- read.csv2(f, check.names = FALSE)   # semicolon / decimal comma
+  x
+}
+raw <- read_any_csv(itrdb_csv)
+need <- c("Variante", "r_res", "p_res", "n_Jahre", "Standort_ID", "ITRDB_ID")
+if (!all(need %in% names(raw))) {
+  cat("Columns in the CSV:", paste(names(raw), collapse = ", "), "\n")
+  stop("Missing columns: ", paste(setdiff(need, names(raw)), collapse = ", "))
+}
+
+pairs_use <- raw %>%
+  mutate(r_res = as.numeric(r_res), p_res = as.numeric(p_res), n_Jahre = as.numeric(n_Jahre),
+         id5 = str_extract(as.character(Standort_ID), "\\d{5}")) %>%
+  filter(Variante == "einzeln", !is.na(r_res)) %>%
+  left_join(sites_df %>% select(id5, site, letter, lat, lon, forest), by = "id5") %>%
+  left_join(itrdb_coords %>% select(ITRDB_ID, lat_i, lon_i), by = "ITRDB_ID") %>%
+  mutate(dist_km = haversine(lat, lon, lat_i, lon_i),
+         class   = cut(dist_km, c(-Inf, 100, 250, Inf), labels = c("NAH", "REGIONAL", "FERN")),
+         sig     = p_res < 0.05)
+
+cat("Pairs used:", nrow(pairs_use), "(expected 17)\n")
+if (anyNA(pairs_use$dist_km)) {
+  print(pairs_use %>% filter(is.na(dist_km)) %>% select(Standort_ID, ITRDB_ID))
+  stop("Distance missing: Standort_ID or ITRDB_ID could not be matched.")
+}
+if (nrow(pairs_use) != 17) warning("Expected 17 pairs, found ", nrow(pairs_use))
+
+if ("Klasse" %in% names(pairs_use)) {
+  print(table(Klasse_Tabelle = pairs_use$Klasse, Klasse_berechnet = pairs_use$class))
+}
+
+pairs_use %>% group_by(class) %>%
+  summarise(n = n(), median_r = median(r_res), .groups = "drop") %>%
+  knitr::kable(digits = 2, caption = "Median r pro Distanzklasse (aus den berechneten Distanzen)")
+
+cat("Spearman r ~ distance:\n"); print(cor.test(~ r_res + dist_km, pairs_use,
+                                                 method = "spearman", exact = FALSE))
+cat("Spearman r ~ overlap (years):\n"); print(cor.test(~ r_res + n_Jahre, pairs_use,
+                                                      method = "spearman", exact = FALSE))
+# log1p / pmax: protects against distance = 0 km (log(0) = -Inf)
+print(summary(lm(r_res ~ log(pmax(dist_km, 1)) + log(n_Jahre), data = pairs_use)))
+```
+
+```{r itrdb-plot, fig.width=7.5, fig.height=4.5}
+pairs_plot <- pairs_use %>%
+  arrange(dist_km) %>%
+  mutate(lab = paste0(letter, " - ", ITRDB_ID, "  (", round(dist_km), " km, ", n_Jahre, " yr)"),
+         lab = factor(lab, levels = rev(unique(lab))))
+
+cols <- c(NAH = "#1b7837", REGIONAL = "#e08214", FERN = "#762a83")
+
+p_itrdb <- ggplot(pairs_plot, aes(r_res, lab)) +
+  geom_vline(xintercept = 0, colour = "grey50", linewidth = 0.3) +
+  geom_segment(aes(x = 0, xend = r_res, yend = lab, colour = class), linewidth = 0.9) +
+  geom_point(aes(fill = class, alpha = sig), shape = 21, size = 3.4, colour = "black") +
+  scale_colour_manual(values = cols, name = "Distance class",
+                      labels = c(NAH = "near (<= 100 km)", REGIONAL = "regional (<= 250 km)",
+                                 FERN = "far (> 250 km)")) +
+  scale_fill_manual(values = cols, name = "Distance class",
+                    labels = c(NAH = "near (<= 100 km)", REGIONAL = "regional (<= 250 km)",
+                               FERN = "far (> 250 km)")) +
+  scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.25),
+                     labels = c(`TRUE` = "p < 0.05", `FALSE` = "p >= 0.05"), name = NULL) +
+  guides(alpha = guide_legend(override.aes = list(fill = "grey30"))) +
+  labs(x = "Correlation r (residual chronologies)", y = NULL,
+       caption = "Sorted by distance between site and ITRDB record (nearest at top). Letters as in Table 1.") +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "right", axis.text.y = element_text(size = 8))
+p_itrdb
+
+ggsave(file.path(fig_dir, "itrdb_correlation_vs_distance.png"),
+       p_itrdb, width = 20, height = 11, units = "cm", dpi = 300)
+```

@@ -1,0 +1,309 @@
+---
+title: "Standortkarte mit Clusterzuordnung"
+subtitle: "Lage der 13 Standorte, Vegetationstyp und aktuelle Clusterzuordnung"
+author: ""
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+Dieses Dokument erzeugt eine Karte aller 13 Standorte für welche Masterchronologien erstellt wurden und informiert über den Vegetationstyp (Boreal/Tundra). Außerdem ordnet sie jedem Standort einen Buchstaben zu und veranschaulicht die Clusterzuordnung aus der Clusteranalyse in `masterchronologien_cluster_qualitaet_final_112026.qmd` (Abschnitt "Clusterberechnung und Dendrogramm"). Der Übersichtlichkeit halber wird jedem Standort ein Buchstabe (A-M) zugewiesen.
+
+Damit die mit `leaflet` erzeugte interaktive HTML-Karte in der PDF erscheint, wurde das R-Paket `webshot2` installiert (`install.packages("webshot2")`); damit erzeugt Quarto einen statischen Screenshot der Karte.
+
+Die Karte wird zusätzlich als PNG im Ordner `D:/Thesis Results structured/Abbildungen` gespeichert, die Standorttabelle (Koordinaten, Vegetationstyp, Cluster) als CSV im Ordner `D:/Thesis Results structured/Tabellen`. Alle Beschriftungen sind auf Englisch.
+
+# Pakete
+
+```{r}
+#| label: setup
+
+# Loads leaflet for the interactive map, dplyr for the join, and
+# htmltools for the custom HTML legend/compass controls.
+
+library(leaflet)
+library(dplyr)
+library(htmltools)
+```
+
+# Ausgabeordner
+
+```{r}
+#| label: ausgabeordner
+
+# Output folders for the figure and the table; created if missing.
+
+fig_dir <- "D:/Thesis Results structured/Abbildungen"
+tab_dir <- "D:/Thesis Results structured/Tabellen"
+for (d in c(fig_dir, tab_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+```
+
+# Standortdaten und Clusterzuordnung
+
+```{r}
+#| label: standortdaten
+
+# Coordinates and biome (vegetation type) for the 13 sites shown on the
+# map.
+data <- data.frame(
+  id = c(
+    "EN25027", "EN25040", "EN25025", "EN25021",
+    "EN24114", "EN24124", "EN23614", "EN23619",
+    "EN22021", "EN22033", "EN22037", "EN22055", "EN22063"
+  ),
+  lon = c(
+    -145.4760248, -145.635571, -145.9487614, -149.766655,
+    -163.698657, -163.469228, -148.762694, -150.403951,
+    -134.216870, -136.290480, -136.299730, -136.568790, -127.497060
+  ),
+  lat = c(
+    65.4489018, 63.1977692, 65.4069293, 67.94786,
+    65.021322, 64.768808, 65.446232, 66.952663,
+    67.388820, 66.934430, 66.627960, 63.267630, 59.969490
+  ),
+  biome = c(
+    "Tundra", "Tundra", "Boreal", "Tundra",
+    "Tundra", "Tundra", "Boreal", "Boreal",
+    "Boreal", "Boreal", "Boreal", "Boreal", "Boreal"
+  )
+)
+data$biome <- trimws(as.character(data$biome))
+
+# Cluster assignment is now loaded directly from the site-wide clustering
+# in masterchronologien_cluster_qualitaet_*.qmd ("Clusterberechnung und
+# Dendrogramm") instead of being copied here by hand. This file is
+# regenerated every time that document is rendered, so the map always
+# reflects the current clustering - no more silent drift.
+cluster_rds_path <- "D:/Masterarbeit/R/Zwischenergebnisse der Rskripte/cluster_assignment_standortuebergreifend.rds"
+
+if (!file.exists(cluster_rds_path)) {
+  stop(
+    "Cluster assignment not found at:\n  ", cluster_rds_path,
+    "\nPlease render the cluster/quality document first ",
+    "so that this file is created."
+  )
+}
+
+cluster_lookup <- readRDS(cluster_rds_path)
+names(cluster_lookup) <- c("id", "cluster")
+
+# Assign a letter label per site (by latitude, north to south), then
+# attach the cluster assignment.
+data <- data %>%
+  arrange(desc(lat)) %>%
+  mutate(label = LETTERS[1:n()]) %>%
+  left_join(cluster_lookup, by = "id")
+
+# Fail loudly and clearly here if something went wrong above (e.g. a
+# join that didn't match, or a step that got dropped), rather than
+# further downstream inside leaflet's formula evaluation.
+required_cols <- c("id", "lon", "lat", "biome", "label", "cluster")
+missing_cols <- setdiff(required_cols, names(data))
+if (length(missing_cols) > 0) {
+  stop("Missing columns in the site data: ", paste(missing_cols, collapse = ", "))
+}
+if (anyNA(data$cluster)) {
+  warning("No cluster assignment for the following sites (id not found in cluster_lookup): ",
+          paste(data$id[is.na(data$cluster)], collapse = ", "))
+}
+```
+
+Die Standorttabelle wird (ohne Anzeige im Dokument) als CSV gespeichert.
+
+```{r}
+#| label: standorttabelle-speichern
+
+# Saves the site table (label, id, coordinates, vegetation type, cluster)
+# with English column headers.
+
+sites_export <- data[, c("label", "id", "lon", "lat", "biome", "cluster")]
+names(sites_export) <- c("Label", "Site", "Longitude", "Latitude", "Vegetation", "Cluster")
+
+write.csv(sites_export,
+          file.path(tab_dir, "sitemap_sites.csv"),
+          row.names = FALSE)
+```
+
+# Kartenelemente
+
+```{r}
+#| label: kartenelemente
+
+# Colour palette, label placement (a few labels are nudged to avoid
+# overlap), the north compass icon, and the HTML legend box listing each
+# site's label, id and cluster.
+
+pal <- colorFactor(
+  palette = c("orange", "yellow"),
+  levels  = c("Boreal", "Tundra")
+)
+
+label_dir <- rep("right", nrow(data))
+label_dir[data$label %in% c("D", "F", "I")] <- "top"
+label_dir[data$label %in% c("H", "G")]      <- "left"
+
+north_compass <- HTML("
+<div style='background:white; border:2px solid black; padding:4px;'>
+<svg width='65' height='65' viewBox='0 0 100 100'>
+
+  <circle cx='50' cy='50' r='45' fill='white' stroke='black' stroke-width='3'/>
+
+  <polygon points='50,8 62,50 50,40 38,50' fill='red'/>
+
+  <polygon points='50,92 62,50 50,60 38,50' fill='white' stroke='black'/>
+
+  <line x1='50' y1='10' x2='50' y2='90' stroke='black' stroke-width='2'/>
+  <line x1='10' y1='50' x2='90' y2='50' stroke='black' stroke-width='2'/>
+
+  <text x='50' y='15' text-anchor='middle' font-size='14' font-weight='bold'>N</text>
+
+</svg>
+</div>
+")
+
+info_box <- HTML(paste0("
+<div style='
+  background:white;
+  border:2px solid black;
+  padding:8px;
+  font-size:13px;
+  line-height:1.3;
+  width:150px;
+'>
+
+<b style='font-size:15px;'>Locations</b><br>",
+
+paste0(
+  "<b style='font-size:15px;'>",
+  data$label,
+  "</b> = ",
+  data$id,
+  " (C ",
+  data$cluster,
+  ")",
+  collapse = "<br>"
+),
+
+"<br><br>
+
+<b style='font-size:15px;'>Vegetation</b><br>
+<span style='color:orange;font-size:16px;'>\u25cf</span> Boreal<br>
+<span style='color:gold;font-size:16px;'>\u25cf</span> Tundra<br><br>
+
+<span style='font-size:11px;'>C = cluster</span>
+
+</div>
+"))
+```
+
+# Karte
+
+```{r}
+#| label: fig-standortkarte
+#| fig-cap: "Site map with vegetation type (colour) and cluster assignment (legend)."
+#| fig-width: 6.5
+#| fig-height: 4.33
+
+# Renders the interactive map: satellite tiles, a metric scale bar,
+# circle markers coloured by biome, letter labels per site, the legend
+# box (top right) and the compass (bottom right).
+#
+# The widget is given a fixed pixel size (900x600, matching the 3:2
+# fig-width/fig-height ratio above) instead of the default "100%".
+# Without an explicit size, webshot2's headless browser cannot reliably
+# resolve the relative width/height when taking the screenshot for the
+# PDF, which is what causes the map to render oversized and cropped.
+
+site_map <- leaflet(data, width = 900, height = 600) %>%
+
+  addProviderTiles("Esri.WorldImagery") %>%
+
+  addScaleBar(
+    position = "bottomleft",
+    options = scaleBarOptions(
+      metric = TRUE,
+      imperial = FALSE,
+      maxWidth = 150
+    )
+  ) %>%
+
+  addCircleMarkers(
+    lng = ~lon,
+    lat = ~lat,
+    radius = 10,
+    color = ~pal(biome),
+    fillOpacity = 0.9,
+    stroke = FALSE
+  ) %>%
+
+  addLabelOnlyMarkers(
+    lng = ~lon,
+    lat = ~lat,
+    label = ~label,
+    labelOptions = lapply(seq_len(nrow(data)), function(i) {
+      labelOptions(
+        noHide = TRUE,
+        direction = label_dir[i],
+        textsize = "20px",
+        style = list(
+          "font-weight" = "bold",
+          "color" = "white",
+          "background-color" = "rgba(0,0,0,0.7)",
+          "padding" = "5px 7px",
+          "border-radius" = "5px"
+        )
+      )
+    })
+  ) %>%
+
+  addControl(
+    html = info_box,
+    position = "topright"
+  ) %>%
+
+  addControl(
+    html = north_compass,
+    position = "bottomright"
+  ) %>%
+
+  setView(
+    lng = -150,
+    lat = 65,
+    zoom = 4
+  )
+
+site_map
+
+# Saves a static PNG of the map (an interactive widget cannot be written
+# to PNG directly). webshot2 opens the saved HTML in a headless browser;
+# 'delay' gives the satellite tiles time to load before the screenshot.
+# 900x600 px at zoom 3 -> 2700x1800 px. A failure here only produces a
+# warning, so the rest of the document still renders.
+map_html <- file.path(tempdir(), "site_map.html")
+tryCatch({
+  htmlwidgets::saveWidget(site_map, map_html, selfcontained = FALSE)
+  invisible(webshot2::webshot(
+    map_html,
+    file   = file.path(fig_dir, "sitemap_cluster_assignment.png"),
+    vwidth = 900, vheight = 600, zoom = 3, delay = 3
+  ))
+}, error = function(e) warning("Map PNG could not be saved: ", conditionMessage(e)))
+```

@@ -1,0 +1,932 @@
+---
+title: "Klimadaten und -analysen"
+author: ""
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+Dieses Skript verarbeitet die monatlichen Wetterdaten aller 13 Standorte und untersucht langfristige Trends in Temperatur und Niederschlag mittels GAMM-Modellen, saisonalen Auswertungen und einem Walter/Lieth-Klimadiagramm. Bei den GAMM handelt es sich um generalisierte additive gemischte Modelle, die nichtlineare zeitliche Trends und standortspezifische Zufallseffekte berücksichtigen.
+
+Die Ergebnisse dieses Dokuments (`wetter_liste`, `weather_all`) bilden die Datengrundlage für die nachfolgende Klima-Wachstum-Analyse (H1).
+
+Alle Abbildungen werden als PNG (300 dpi) und PDF im Ordner `D:/Thesis Results structured/Abbildungen` gespeichert, alle Tabellen als CSV im Ordner `D:/Thesis Results structured/Tabellen`. Alle Beschriftungen darin sind auf Englisch.
+
+# Wetterdaten einlesen
+
+## Hilfsfunktion und vollständige Wetterliste
+
+```{r}
+#| label: setup
+
+# Loads the packages needed for data processing, GAMM models and plotting,
+# and narrows the console width so printed output fits the PDF page.
+
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(mgcv)
+library(tidyr)
+
+options(width = 76)
+```
+
+## Ausgabeordner und Speicherfunktion
+
+Abbildungen werden als PNG (300 dpi) und als PDF gespeichert, Tabellen als CSV. Die Ordner werden bei Bedarf angelegt. Alle Dateinamen beginnen mit `climate_`, damit sie nicht mit Dateien aus anderen Dokumenten kollidieren.
+
+```{r}
+#| label: ausgabeordner
+
+# Output folders for figures and tables, plus a helper that writes a plot
+# (ggplot2 objects via print()) to PNG (300 dpi) and PDF.
+
+fig_dir <- "D:/Thesis Results structured/Abbildungen"
+tab_dir <- "D:/Thesis Results structured/Tabellen"
+for (d in c(fig_dir, tab_dir)) if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+
+# plot_fun: a function without arguments that draws the plot.
+save_figure <- function(name, plot_fun, width = 7, height = 4.5, dpi = 300) {
+  png_file <- file.path(fig_dir, paste0(name, ".png"))
+  pdf_file <- file.path(fig_dir, paste0(name, ".pdf"))
+
+  png(png_file, width = width, height = height, units = "in", res = dpi)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  pdf(pdf_file, width = width, height = height)
+  tryCatch(plot_fun(), finally = dev.off())
+
+  invisible(c(png_file, pdf_file))
+}
+```
+
+Die Funktion `read_weather_file` liest die Wetterdateien ein und weist den Spalten `year`, `month`, `tmean` und `precip` numerische Datentypen zu. Daraus erstellt sie aus Jahr und Monat eine Datumsvariable, die jeweils auf den ersten Tag des Monats gesetzt wird.
+
+```{r}
+#| label: funktion-read-weather
+
+# Reader for semicolon-delimited weather files with decimal commas; adds a
+# Date column derived from year and month.
+
+read_weather_file <- function(path) {
+  read_delim(
+    file = path,
+    delim = ";",
+    locale = locale(decimal_mark = ",", grouping_mark = "."),
+    col_types = cols(
+      year   = col_double(),
+      month  = col_double(),
+      tmean  = col_double(),
+      precip = col_double()
+    )
+  ) %>%
+    mutate(date = as.Date(sprintf("%d-%02d-01", year, month)))
+}
+```
+
+Nun werden die monatlichen Wetterdaten der 13 Standorte eingelesen, in einer nach Standortnamen benannten Liste gespeichert und anschließend die Anzahl der Stationen sowie der verfügbare Zeitraum jeder Wetterzeitreihe überprüft.
+
+```{r}
+#| label: wetterliste-vollstaendig
+
+# Reads all 13 monthly weather files and combines them into a single named
+# list, one entry per site.
+
+weather_dir <- "D:/Praktikum AWI/crossdating_isa/wetterdaten"
+
+wetter_liste <- list(
+
+  # 2025 sites
+  EN25021 = read_weather_file(
+    file.path(weather_dir, "EN25021_monthly_all_1880-2022.csv")
+  ),
+  EN25025 = read_weather_file(
+    file.path(weather_dir, "EN25025_monthly_all_1880-2022.csv")
+  ),
+  EN25027 = read_weather_file(
+    file.path(weather_dir, "EN25027_monthly_all_1880-2022.csv")
+  ),
+  EN25040 = read_weather_file(
+    file.path(weather_dir, "EN25040_monthly_all_1880-2022.csv")
+  ),
+
+  # 2024 sites
+  EN24114 = read_weather_file(
+    file.path(weather_dir, "EN24114_monthly_all.csv")
+  ),
+  EN24124 = read_weather_file(
+    file.path(weather_dir, "EN24124_monthly_all.csv")
+  ),
+
+  # 2023 sites
+  EN23619 = read_weather_file(
+    file.path(weather_dir, "EN23619_monthly_all.csv")
+  ),
+  EN23614 = read_weather_file(
+    file.path(weather_dir, "EN23614_monthly_all.csv")
+  ),
+
+  # 2022 sites
+  EN22021 = read_weather_file(
+    file.path(weather_dir, "EN22021_monthly_all.csv")
+  ),
+  EN22033 = read_weather_file(
+    file.path(weather_dir, "EN22033_monthly_all.csv")
+  ),
+  EN22037 = read_weather_file(
+    file.path(weather_dir, "EN22037_monthly_all.csv")
+  ),
+  EN22055 = read_weather_file(
+    file.path(weather_dir, "EN22055_monthly_all.csv")
+  ),
+  EN22063 = read_weather_file(
+    file.path(weather_dir, "EN22063_monthly_all.csv")
+  )
+)
+
+if (length(wetter_liste) != 13) {
+  stop("wetter_liste does not contain exactly 13 sites.")
+}
+
+cat("Number of weather stations:", length(wetter_liste), "\n")
+cat("Stations:", paste(names(wetter_liste), collapse = ", "), "\n")
+cat("\nTime ranges:\n")
+for (i in seq_along(wetter_liste)) {
+  cat("  ", names(wetter_liste)[i], ": ",
+      min(wetter_liste[[i]]$year), "-", max(wetter_liste[[i]]$year),
+      "\n", sep = "")
+}
+
+# Save the available time range per site as a table (CSV)
+weather_ranges <- data.frame(
+  "Site"       = names(wetter_liste),
+  "First year" = sapply(wetter_liste, function(x) min(x$year)),
+  "Last year"  = sapply(wetter_liste, function(x) max(x$year)),
+  "N months"   = sapply(wetter_liste, nrow),
+  check.names  = FALSE,
+  row.names    = NULL
+)
+write.csv(weather_ranges,
+          file.path(tab_dir, "climate_weather_time_ranges.csv"),
+          row.names = FALSE)
+```
+
+## Zusammenführen zu `weather_all`
+
+Dieser Chunk vereint alle 13 Wettertabellen in einen Data frame und kontrolliert diesen auf Vollständigkeit.
+
+```{r}
+#| label: weather-all-erstellen
+
+# Combines all 13 weather tables into one long data frame and checks row
+# count, year range and number of sites.
+
+weather_all <- bind_rows(wetter_liste, .id = "site")
+
+cat("=== Overview ===\n")
+cat("Total rows:", nrow(weather_all), "\n")
+cat("Period:", min(weather_all$year), "-", max(weather_all$year), "\n")
+cat("Sites:", length(unique(weather_all$site)), "\n")
+```
+
+# Klimatrend-Analysen
+
+## Jahreswerte berechnen
+
+Jetzt werden die monatlichen Wetterdaten jedes Standorts zu jährlichen Mitteltemperaturen und Niederschlagssummen aggregiert und die Standortdaten zu einem gemeinsamen Datensatz zusammengeführt, sowie der Analysezeitraum und die Anzahl der enthaltenen Standorte überprüft.
+
+```{r}
+#| label: jahreswerte-berechnen
+
+# Aggregates each site's monthly data to annual mean temperature and annual
+# precipitation sum for 1978-2021. Incomplete years, and years without any
+# precipitation (data gaps), are set to NA instead of 0.
+
+jahresdaten <- lapply(wetter_liste, function(df) {
+  df %>%
+    filter(year >= 1978, year <= 2021) %>%
+    group_by(year) %>%
+    summarise(
+      Temperatur = if (sum(!is.na(tmean)) == 12) mean(tmean) else NA_real_,
+      Niederschlag = if (sum(!is.na(precip)) == 12 && sum(precip, na.rm = TRUE) > 0)
+        sum(precip) else NA_real_,
+      .groups = "drop"
+    )
+})
+
+daten <- bind_rows(jahresdaten, .id = "Standort")
+daten$Standort <- factor(daten$Standort)
+
+# Check: the four 2025 sites should have 39 precipitation years, all others 44
+print(as.data.frame(daten %>%
+  group_by(Standort) %>%
+  summarise(n_T = sum(!is.na(Temperatur)), n_P = sum(!is.na(Niederschlag)))))
+
+cat("=== Analysis period ===\n")
+cat("Period:", min(daten$year), "-", max(daten$year), "\n")
+cat("Number of sites:", length(unique(daten$Standort)), "\n")
+```
+
+## GAMM-Trends: Temperatur und Niederschlag
+
+Fortfolgend wird jeweils ein GAMM mit einem nichtlinearen zeitlichen Trend über das Jahr und einem zufälligen standortspezifischen Interzept an Temperatur- und Niederschlagsdaten angepasst und anschließend die statistischen Ergebnisse der geglätteten Jahrseffekte ausgegeben.
+
+```{r}
+#| label: gamm-modelle
+
+# Fits a GAMM with a smooth year trend and a random site intercept, once for
+# temperature and once for precipitation.
+
+mod_temp <- gam(
+  Temperatur ~ s(year, k = 12) + s(Standort, bs = "re"),
+  data = daten,
+  method = "REML"
+)
+
+mod_precip <- gam(
+  Niederschlag ~ s(year, k = 12) + s(Standort, bs = "re"),
+  data = daten,
+  method = "REML"
+)
+
+# Collects the smooth-term tests of both models in one table (rounded) and
+# saves it as CSV; the same table is shown below.
+gamm_models <- list(Temperature = mod_temp, Precipitation = mod_precip)
+
+gamm_table <- do.call(rbind, lapply(names(gamm_models), function(nm) {
+  st <- summary(gamm_models[[nm]])$s.table
+  data.frame(
+    "Model"   = nm,
+    "Term"    = rownames(st),
+    "edf"     = round(st[, "edf"], 2),
+    "Ref.df"  = round(st[, "Ref.df"], 2),
+    "F"       = round(st[, "F"], 2),
+    "p-value" = signif(st[, "p-value"], 3),
+    check.names = FALSE,
+    row.names   = NULL
+  )
+}))
+
+write.csv(gamm_table,
+          file.path(tab_dir, "climate_gamm_smooth_terms.csv"),
+          row.names = FALSE)
+
+knitr::kable(
+  gamm_table,
+  row.names = FALSE,
+  caption   = "Smooth-term results of the GAMMs for annual mean temperature and annual precipitation sum.",
+  format    = "latex",
+  booktabs  = TRUE,
+  longtable = FALSE
+)
+```
+
+## Visualisierung der langfristigen Trends
+
+Folgender Code berechnet aus dem Temperatur-GAMM Vorhersagewerte für jedes Jahr, ergänzt ein 95-%-Konfidenzband und stellt den geschätzten langfristigen Temperaturtrend gemeinsam mit den beobachteten Jahreswerten aller 13 Standorte grafisch dar.
+
+```{r}
+#| label: fig-trend-temperatur
+#| fig-cap: "Temperature trend across all 13 sites, 1978-2021, with 95% confidence band."
+
+# Plots the estimated temperature trend across all sites together with the
+# raw annual values and a 95% confidence band.
+
+jahre_seq <- seq(min(daten$year), max(daten$year), by = 1)
+
+pred_temp <- data.frame(
+  year = jahre_seq,
+  Standort = rep(levels(daten$Standort), length.out = length(jahre_seq))
+)
+pred_temp$Standort <- factor(pred_temp$Standort, levels = levels(daten$Standort))
+
+# The random site intercept is excluded from the prediction: otherwise the
+# curve would jump between the site offsets, because the sites in pred_temp
+# are cycled through year by year. exclude = "s(Standort)" returns the
+# population-level trend (intercept + s(year)) only.
+pred <- predict(mod_temp, newdata = pred_temp, se.fit = TRUE,
+                exclude = "s(Standort)")
+pred_temp$fit <- pred$fit
+pred_temp$lower <- pred$fit - 1.96 * pred$se.fit
+pred_temp$upper <- pred$fit + 1.96 * pred$se.fit
+
+p_trend_temp <- ggplot() +
+  geom_point(data = daten, aes(year, Temperatur), alpha = 0.25, size = 0.6) +
+  geom_ribbon(data = pred_temp, aes(x = year, ymin = lower, ymax = upper),
+              alpha = 0.2, fill = "#D55E00") +
+  geom_line(data = pred_temp, aes(year, fit), colour = "#D55E00", linewidth = 0.7) +
+  labs(
+    x = "Year",
+    y = "Mean annual temperature (°C)"
+  ) +
+  theme_classic(base_size = 12)
+
+p_trend_temp
+
+save_figure("climate_trend_temperature", function() print(p_trend_temp))
+```
+
+Für den Niederschlag wird das Gleiche gemacht.
+
+```{r}
+#| label: fig-trend-niederschlag
+#| fig-cap: "Precipitation trend across all 13 sites, 1978-2021, with 95% confidence band."
+
+# Plots the estimated precipitation trend across all sites together with the
+# raw annual values and a 95% confidence band.
+
+pred_precip <- data.frame(
+  year = jahre_seq,
+  Standort = rep(levels(daten$Standort), length.out = length(jahre_seq))
+)
+pred_precip$Standort <- factor(pred_precip$Standort, levels = levels(daten$Standort))
+
+# Random site intercept excluded, see the temperature trend above.
+pred <- predict(mod_precip, newdata = pred_precip, se.fit = TRUE,
+                exclude = "s(Standort)")
+pred_precip$fit <- pred$fit
+pred_precip$lower <- pred$fit - 1.96 * pred$se.fit
+pred_precip$upper <- pred$fit + 1.96 * pred$se.fit
+
+p_trend_precip <- ggplot() +
+  geom_point(data = daten, aes(year, Niederschlag), alpha = 0.25, size = 0.6) +
+  geom_ribbon(data = pred_precip, aes(x = year, ymin = lower, ymax = upper),
+              alpha = 0.2, fill = "#0072B2") +
+  geom_line(data = pred_precip, aes(year, fit), colour = "#0072B2", linewidth = 0.7) +
+  labs(
+    x = "Year",
+    y = "Annual precipitation sum (mm)"
+  ) +
+  theme_classic(base_size = 12)
+
+p_trend_precip
+
+save_figure("climate_trend_precipitation", function() print(p_trend_precip))
+```
+
+## Saisonale Muster (6-Jahres-Perioden)
+
+Weiter wird der Untersuchungszeitraum 1986–2021 in sechs sechsjährige Perioden eingeteilt und für jeden Standort und Monat die mittlere Temperatur berechnet und anschließend die monatlichen Temperaturverläufe der 13 Standorte für die einzelnen Zeiträume in einer Grafik dargestellt.
+
+```{r}
+#| label: fig-saison-temperatur
+#| fig-cap: "Mean seasonal cycle of temperature by site, split into six-year periods (1986-2021)."
+
+# Splits 1986-2021 into six-year periods and plots the monthly temperature
+# cycle per site within each period. (1986-2021 = 36 years = 6 x 6 years,
+# which is why this section does not use 1978-2021.)
+
+daten_monat_temp <- bind_rows(wetter_liste, .id = "Standort") %>%
+  filter(year >= 1986, year <= 2021) %>%
+  mutate(
+    Zeitraum = case_when(
+      year >= 1986 & year <= 1991 ~ "1986-1991",
+      year >= 1992 & year <= 1997 ~ "1992-1997",
+      year >= 1998 & year <= 2003 ~ "1998-2003",
+      year >= 2004 & year <= 2009 ~ "2004-2009",
+      year >= 2010 & year <= 2015 ~ "2010-2015",
+      year >= 2016 & year <= 2021 ~ "2016-2021"
+    )
+  )
+
+saison_temp <- daten_monat_temp %>%
+  group_by(Zeitraum, Standort, month) %>%
+  summarise(
+    Temperatur = mean(tmean, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+saison_temp$Zeitraum <- factor(
+  saison_temp$Zeitraum,
+  levels = c("1986-1991", "1992-1997", "1998-2003",
+             "2004-2009", "2010-2015", "2016-2021")
+)
+
+farben <- c(
+  "#0072B2", "#E69F00", "#009E73", "#D55E00",
+  "#CC79A7", "#56B4E9", "#F0E442", "#000000",
+  "#A852A0", "#B8CCE8", "#FFB347", "#8DB600", "#FF6B6B"
+)
+names(farben) <- levels(factor(saison_temp$Standort))
+
+p_saison_temp <- ggplot(saison_temp, aes(x = month, y = Temperatur,
+                        colour = Standort, group = Standort)) +
+  geom_line(linewidth = 0.4, alpha = 0.8) +
+  facet_wrap(~Zeitraum, nrow = 2) +
+  scale_colour_manual(values = farben, guide = "none") +
+  scale_x_continuous(
+    breaks = c(1, 3, 5, 7, 9, 11),
+    labels = c("Jan", "Mar", "May", "Jul", "Sep", "Nov")
+  ) +
+  labs(
+    x = "Month",
+    y = "Mean temperature (°C)"
+  ) +
+  theme_classic(base_size = 10) +
+  theme(
+    panel.grid.major = element_line(colour = "grey85", linewidth = 0.25),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)
+  )
+
+p_saison_temp
+
+save_figure("climate_seasonal_temperature_6yr", function() print(p_saison_temp))
+```
+
+Das Gleiche wird nochmal für den Niederschlag gemacht.
+
+```{r}
+#| label: fig-saison-niederschlag
+#| fig-cap: "Mean seasonal cycle of precipitation by site, split into six-year periods (1986-2021)."
+
+# Splits 1986-2021 into six-year periods and plots the monthly precipitation
+# cycle per site within each period.
+
+daten_monat <- bind_rows(wetter_liste, .id = "Standort") %>%
+  filter(year >= 1986, year <= 2021) %>%
+  mutate(
+    Zeitraum = case_when(
+      year >= 1986 & year <= 1991 ~ "1986-1991",
+      year >= 1992 & year <= 1997 ~ "1992-1997",
+      year >= 1998 & year <= 2003 ~ "1998-2003",
+      year >= 2004 & year <= 2009 ~ "2004-2009",
+      year >= 2010 & year <= 2015 ~ "2010-2015",
+      year >= 2016 & year <= 2021 ~ "2016-2021"
+    )
+  )
+
+saison <- daten_monat %>%
+  group_by(Zeitraum, Standort, month) %>%
+  summarise(Niederschlag = mean(precip, na.rm = TRUE), .groups = "drop")
+
+saison$Zeitraum <- factor(
+  saison$Zeitraum,
+  levels = c("1986-1991", "1992-1997", "1998-2003",
+             "2004-2009", "2010-2015", "2016-2021")
+)
+
+names(farben) <- levels(factor(saison$Standort))
+
+p_saison_precip <- ggplot(saison, aes(x = month, y = Niederschlag,
+                   colour = Standort, group = Standort)) +
+  geom_line(linewidth = 0.4, alpha = 0.8) +
+  facet_wrap(~Zeitraum, nrow = 2) +
+  scale_colour_manual(values = farben, guide = "none") +
+  scale_x_continuous(
+    breaks = c(1, 3, 5, 7, 9, 11),
+    labels = c("Jan", "Mar", "May", "Jul", "Sep", "Nov")
+  ) +
+  labs(
+    x = "Month",
+    y = "Mean precipitation (mm)"
+  ) +
+  theme_classic(base_size = 10) +
+  theme(
+    panel.grid.major = element_line(colour = "grey85", linewidth = 0.25),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)
+  )
+
+p_saison_precip
+
+save_figure("climate_seasonal_precipitation_6yr", function() print(p_saison_precip))
+```
+
+## Jahresübersicht: Temperatur und Niederschlag
+
+Für jeden Standort werden für den Untersuchungszeitraum die jährlichen Mitteltemperaturen und Niederschlagssummen berechnet und mithilfe linearer Regressionen auf zeitliche Trends untersucht.
+
+```{r}
+#| label: fig-jahresuebersicht
+#| fig-cap: "Annual temperature and precipitation with linear trend, by site (1986-2021)."
+
+# Fits a linear year trend per site for temperature and precipitation and
+# arranges both variables in one facet grid for comparison across sites.
+
+jahresdaten <- lapply(wetter_liste, function(df) {
+  df %>%
+    filter(year >= 1986, year <= 2021) %>%
+    group_by(year) %>%
+    summarise(
+      Temperatur = if (sum(!is.na(tmean)) == 12) mean(tmean) else NA_real_,
+      Niederschlag = if (sum(!is.na(precip)) == 12 && sum(precip) > 0) sum(precip) else NA_real_,
+      .groups = "drop"
+    )
+})
+
+jahreswerte <- bind_rows(jahresdaten, .id = "Standort")
+jahreswerte$Standort <- factor(jahreswerte$Standort)
+
+trend_temp <- jahreswerte %>%
+  group_by(Standort) %>%
+  do({
+    modell <- lm(Temperatur ~ year, data = .)
+    pred <- predict(modell, newdata = ., interval = "confidence")
+    data.frame(
+      Standort = unique(.$Standort),
+      Parameter = "Temperatur",
+      year = .$year,
+      fit = pred[, 1], lower = pred[, 2], upper = pred[, 3]
+    )
+  })
+
+trend_prec <- jahreswerte %>%
+  group_by(Standort) %>%
+  do({
+    modell <- lm(Niederschlag ~ year, data = .)
+    pred <- predict(modell, newdata = ., interval = "confidence")
+    data.frame(
+      Standort = unique(.$Standort),
+      Parameter = "Niederschlag",
+      year = .$year,
+      fit = pred[, 1], lower = pred[, 2], upper = pred[, 3]
+    )
+  })
+
+trend <- bind_rows(trend_temp, trend_prec)
+
+jahreswerte_long <- jahreswerte %>%
+  pivot_longer(
+    cols = c(Temperatur, Niederschlag),
+    names_to = "Parameter", values_to = "Wert"
+  )
+
+p_annual <- ggplot(jahreswerte_long, aes(x = year, y = Wert, colour = Parameter)) +
+  geom_line(linewidth = 0.4, alpha = 0.7) +
+  geom_ribbon(data = trend,
+              aes(x = year, ymin = lower, ymax = upper, fill = Parameter),
+              colour = NA, alpha = 0.12, inherit.aes = FALSE) +
+  geom_line(data = trend, aes(x = year, y = fit, colour = Parameter),
+            linewidth = 0.6, inherit.aes = FALSE) +
+  facet_grid(
+    Parameter ~ Standort, scales = "free_y",
+    labeller = labeller(Parameter = c(Temperatur   = "Temperature (°C)",
+                                      Niederschlag = "Precipitation (mm)"))
+  ) +
+  scale_colour_manual(
+    values = c(Temperatur = "#D55E00", Niederschlag = "#0072B2"),
+    guide = "none"
+  ) +
+  scale_fill_manual(
+    values = c(Temperatur = "#D55E00", Niederschlag = "#0072B2"),
+    guide = "none"
+  ) +
+  scale_x_continuous(limits = c(1986, 2021), breaks = seq(1986, 2021, 10)) +
+  labs(
+    x = "Year",
+    y = NULL
+  ) +
+  theme_bw(base_size = 9) +
+  theme(
+    panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.4),
+    strip.background = element_rect(fill = "grey90", colour = "black"),
+    strip.text = element_text(size = 7, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)
+  )
+
+p_annual
+
+# 13 site columns need more width than the default figure size
+save_figure("climate_annual_overview_by_site", function() print(p_annual),
+            width = 12, height = 5)
+```
+
+## Walter/Lieth-Klimadiagramm
+
+Die monatlichen Mittelwerte der Temperatur und des Niederschlags werden für den gemeinsamen Überlappungszeitraum der Chronologien (1978–2021) über alle 13 Standorte gemittelt und in einem Walter/Lieth-Klimadiagramm dargestellt. Jahre ohne jeglichen Niederschlagswert (vermutete Datenlücken bei den Standorten EN25021, EN25025, EN25027 und EN25040, siehe Abbildungen 2 und 5) werden dabei, wie im Abschnitt zum Klimaraum, als fehlend behandelt und nicht als 0 mm gemittelt.
+
+```{r}
+#| label: fig-walter-lieth
+#| fig-cap: "Walter/Lieth climate diagram averaged over all 13 sites (1978-2021)."
+
+# Averages monthly temperature and precipitation across all sites
+# (1978-2021, the common overlap period of the chronologies) and draws a
+# classic Walter/Lieth climate diagram.
+# Years without any precipitation are treated as missing (suspected data
+# gaps at EN25021, EN25025, EN25027 and EN25040, see Figures 2 and 5), as in
+# the climate-space analysis below; otherwise the zeros would be averaged
+# in as real 0 mm months and bias precipitation downwards.
+
+klima <- bind_rows(wetter_liste, .id = "Standort") %>%
+  filter(year >= 1978, year <= 2021) %>%
+  group_by(Standort, year) %>%
+  mutate(precip = if (sum(precip, na.rm = TRUE) > 0) precip else NA_real_) %>%
+  ungroup() %>%
+  group_by(Standort, month) %>%
+  summarise(
+    Temperatur = mean(tmean, na.rm = TRUE),
+    Niederschlag = mean(precip, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(month) %>%
+  summarise(
+    Temperatur = mean(Temperatur),
+    Niederschlag = mean(Niederschlag),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Monat = factor(
+      month, levels = 1:12,
+      labels = c("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    ),
+    P2T = Niederschlag / 2,
+    humid = Niederschlag >= 2 * Temperatur
+  )
+
+Tmittel <- mean(klima$Temperatur)
+Psumme <- sum(klima$Niederschlag)
+
+# Save the monthly means behind the diagram as a table (CSV)
+klima_export <- data.frame(
+  "Month"                      = klima$Monat,
+  "Mean temperature (°C)"      = round(klima$Temperatur, 2),
+  "Mean precipitation (mm)"    = round(klima$Niederschlag, 2),
+  check.names = FALSE
+)
+write.csv(klima_export,
+          file.path(tab_dir, "climate_walter_lieth_monthly_means.csv"),
+          row.names = FALSE)
+
+p_walter <- ggplot(klima, aes(x = Monat)) +
+  geom_ribbon(data = subset(klima, humid),
+              aes(ymin = Temperatur, ymax = P2T, group = 1),
+              fill = "#4C9BE8", alpha = 0.45) +
+  geom_ribbon(data = subset(klima, !humid),
+              aes(ymin = P2T, ymax = Temperatur, group = 1),
+              fill = "#F4B183", alpha = 0.45) +
+  geom_line(aes(y = P2T, group = 1), colour = "#0072B2", linewidth = 0.6) +
+  geom_point(aes(y = P2T), colour = "#0072B2", size = 1.3) +
+  geom_line(aes(y = Temperatur, group = 1), colour = "#D55E00", linewidth = 0.6) +
+  geom_point(aes(y = Temperatur), colour = "#D55E00", size = 1.3) +
+  scale_y_continuous(
+    name = "Temperature (°C)",
+    limits = c(floor(min(klima$Temperatur) - 2), ceiling(max(klima$P2T) + 2)),
+    sec.axis = sec_axis(~ . * 2, name = "Precipitation (mm)")
+  ) +
+  labs(
+    subtitle = paste0(
+      "Mean of all 13 sites, 1978-2021 | T = ", round(Tmittel, 1), " °C, ",
+      "P = ", round(Psumme), " mm"
+    ),
+    x = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid.major = element_line(colour = "grey85", linewidth = 0.25),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+    axis.title.y.left = element_text(colour = "#D55E00", face = "bold"),
+    axis.title.y.right = element_text(colour = "#0072B2", face = "bold")
+  )
+
+p_walter
+
+save_figure("climate_walter_lieth", function() print(p_walter))
+```
+
+# Abschluss
+
+## Endkontrolle
+
+Abschließend werden die Anzahl der Standorte, die Gesamtzahl der Datensätze sowie der erfasste Zeitraum überprüft, um die Vollständigkeit und Konsistenz der zusammengeführten Wetterdaten sicherzustellen.
+
+```{r}
+#| label: final-checks
+
+# Confirms the number of sites, the combined row count and the overall year
+# range against the expected values.
+
+# Expected: 13
+length(wetter_liste)
+
+# Expected: sum of all 13 individual site row counts
+nrow(weather_all)
+
+# Expected: full historic range across all 13 sites
+range(weather_all$year)
+```
+
+## Klimaraum der Untersuchungsstandorte
+
+Für jeden Standort wird die mittlere Lufttemperatur gegen die Niederschlagssumme aufgetragen, jeweils für das Gesamtjahr und für die Vegetationsperiode (Mai bis September) im Zeitraum 1978–2021.
+
+```{r}
+# 2.7 Climate space of the study sites -----------------------------------
+# Mean annual and growing-season precipitation sum plotted against mean
+# annual and growing-season air temperature (reference period 1978-2021;
+# annual and growing-season air temperature (reference period 1978-2021).
+
+library(ggrepel)   # install.packages("ggrepel") if not yet installed
+
+ref_start  <- 1978        #overlap periode
+ref_end    <- 2021
+veg_months <- 5:9                      # growing season: May-September
+veg_label  <- "Growing season (May\u2013Sep)"
+
+# Treat years without any precipitation as missing (suspected data gaps,
+# see zeros in Figures 2 and 5), then keep only the reference period.
+monat_ref <- weather_all %>%
+  filter(year >= ref_start, year <= ref_end) %>%
+  group_by(site, year) %>%
+  mutate(precip = if (sum(precip, na.rm = TRUE) > 0) precip else NA_real_) %>%
+  ungroup()
+
+# Annual values per site and year (complete years only)
+annual_year <- monat_ref %>%
+  group_by(site, year) %>%
+  summarise(
+    T_val = if (sum(!is.na(tmean))  == 12) mean(tmean) else NA_real_,
+    P_val = if (sum(!is.na(precip)) == 12) sum(precip)  else NA_real_,
+    .groups = "drop"
+  ) %>%
+  mutate(Period = "Annual")
+
+# Growing-season values per site and year (complete seasons only)
+veg_year <- monat_ref %>%
+  filter(month %in% veg_months) %>%
+  group_by(site, year) %>%
+  summarise(
+    T_val = if (sum(!is.na(tmean))  == length(veg_months)) mean(tmean) else NA_real_,
+    P_val = if (sum(!is.na(precip)) == length(veg_months)) sum(precip)  else NA_real_,
+    .groups = "drop"
+  ) %>%
+  mutate(Period = veg_label)
+
+# Site means (and interannual SD) over the reference period
+klimaraum <- bind_rows(annual_year, veg_year) %>%
+  group_by(Period, site) %>%
+  summarise(
+    n_years_T = sum(!is.na(T_val)),
+    n_years_P = sum(!is.na(P_val)),
+    T_mean = mean(T_val, na.rm = TRUE),
+    T_sd   = sd(T_val,   na.rm = TRUE),
+    P_mean = mean(P_val, na.rm = TRUE),
+    P_sd   = sd(P_val,   na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(Period = factor(Period, levels = c("Annual", veg_label)))
+
+# Check: number of years actually used per site (expected: 44 for
+# temperature; fewer for precipitation where zero-precipitation years were
+# set to missing)
+print(as.data.frame(klimaraum[, c("Period", "site", "n_years_T", "n_years_P")]))
+
+# Save the site means as a table (CSV)
+klimaraum_export <- data.frame(
+  "Period"                  = klimaraum$Period,
+  "Site"                    = klimaraum$site,
+  "N years (T)"             = klimaraum$n_years_T,
+  "N years (P)"             = klimaraum$n_years_P,
+  "Mean temperature (°C)"   = round(klimaraum$T_mean, 2),
+  "SD temperature (°C)"     = round(klimaraum$T_sd, 2),
+  "Mean precipitation (mm)" = round(klimaraum$P_mean, 1),
+  "SD precipitation (mm)"   = round(klimaraum$P_sd, 1),
+  check.names = FALSE
+)
+write.csv(klimaraum_export,
+          file.path(tab_dir, "climate_site_climate_space_1991_2020.csv"),
+          row.names = FALSE)
+
+# Forest type of each site (also used for the boxplots in section 2.8).
+# Points are coloured by forest type to show how tundra and boreal sites
+# overlap in climate space (climate mixing of the mosaic distribution).
+tundra_sites <- c("EN25021", "EN25027", "EN24114", "EN24124", "EN25040")
+boreal_sites <- c("EN22021", "EN23619", "EN22033", "EN22037",
+                  "EN23614", "EN25025", "EN22055", "EN22063")
+# Colours as in the site map: orange = boreal, yellow = tundra-proximal
+eco_cols <- c(Tundra = "#FFE600", Boreal = "#D95F02")
+
+klimaraum_plot <- klimaraum %>%
+  mutate(Ecosystem = factor(ifelse(site %in% tundra_sites, "Tundra", "Boreal"),
+                            levels = c("Tundra", "Boreal")))
+
+# Plot: precipitation sum over mean temperature, one panel per period.
+# Error bars show +/- 1 SD of the interannual variability.
+p_klimaraum <- ggplot(klimaraum_plot, aes(x = T_mean, y = P_mean)) +
+  geom_errorbar(aes(ymin = P_mean - P_sd, ymax = P_mean + P_sd),
+                colour = "grey70", linewidth = 0.3, width = 0) +
+  geom_errorbarh(aes(xmin = T_mean - T_sd, xmax = T_mean + T_sd),
+                 colour = "grey70", linewidth = 0.3, height = 0) +
+  geom_point(aes(fill = Ecosystem, shape = Ecosystem), size = 3,
+             colour = "black", stroke = 0.4) +
+  geom_text_repel(aes(label = site), size = 2.8, min.segment.length = 0.2,
+                  max.overlaps = Inf) +
+  scale_fill_manual(values = eco_cols, name = "Forest type") +
+  scale_shape_manual(values = c(Tundra = 24, Boreal = 21), name = "Forest type") +
+  facet_wrap(~Period, scales = "free", nrow = 1) +
+  labs(
+    x = "Mean air temperature (\u00B0C)",
+    y = "Mean precipitation sum (mm)",
+    subtitle = paste0("Site means ", ref_start, "\u2013", ref_end,
+                      " (error bars: \u00B11 SD of annual values)")
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.border     = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+    strip.background = element_rect(fill = "grey90", colour = "black"),
+    strip.text       = element_text(face = "bold"),
+    legend.position  = "bottom"
+  )
+
+p_klimaraum
+
+save_figure("climate_site_climate_space_1991_2020",
+            function() print(p_klimaraum), width = 10, height = 5)
+```
+
+```{r}
+# 2.8 Tundra vs. boreal sites: boxplots of climate ------------------------
+# Boxplots of site-mean temperature and precipitation sum (1978-2021),
+# annual and growing season, for tundra and boreal sites.
+# Requires the object `klimaraum` from section 2.7.
+
+# --- Ecosystem types -----------------------------------------------------
+# `tundra_sites`, `boreal_sites` and `eco_cols` are defined in section 2.7.
+
+all_sites <- levels(factor(klimaraum$site))
+unassigned <- setdiff(all_sites, c(tundra_sites, boreal_sites))
+doubled    <- intersect(tundra_sites, boreal_sites)
+if (length(unassigned) > 0)
+  stop("Sites not assigned: ", paste(unassigned, collapse = ", "))
+if (length(doubled) > 0)
+  stop("Sites assigned twice: ", paste(doubled, collapse = ", "))
+
+# --- Long format: one row per period x site x variable -------------------
+klima_gruppen <- klimaraum %>%
+  mutate(Ecosystem = ifelse(site %in% tundra_sites, "Tundra", "Boreal")) %>%
+  select(Period, site, Ecosystem, T_mean, P_mean) %>%
+  pivot_longer(c(T_mean, P_mean), names_to = "Variable", values_to = "Value") %>%
+  mutate(
+    Ecosystem = factor(Ecosystem, levels = c("Tundra", "Boreal")),
+    Variable  = factor(Variable, levels = c("T_mean", "P_mean"),
+                       labels = c("Mean air temperature (\u00B0C)",
+                                  "Mean precipitation sum (mm)"))
+  )
+
+# Number of sites per group for the axis labels
+n_sites <- table(c(rep("Tundra", length(tundra_sites)),
+                   rep("Boreal", length(boreal_sites))))
+eco_labels <- c(Tundra = paste0("Tundra\n(n = ", n_sites["Tundra"], ")"),
+                Boreal = paste0("Boreal\n(n = ", n_sites["Boreal"], ")"))
+
+# Save the summary statistics as a table (CSV)
+gruppen_summary <- klima_gruppen %>%
+  group_by(Period, Variable, Ecosystem) %>%
+  summarise(
+    n      = n(),
+    Mean   = round(mean(Value), 2),
+    SD     = round(sd(Value), 2),
+    Median = round(median(Value), 2),
+    Min    = round(min(Value), 2),
+    Max    = round(max(Value), 2),
+    .groups = "drop"
+  )
+write.csv(gruppen_summary,
+          file.path(tab_dir, "climate_tundra_boreal_summary_1991_2020.csv"),
+          row.names = FALSE)
+
+# --- Plot ----------------------------------------------------------------
+p_gruppen <- ggplot(klima_gruppen, aes(x = Ecosystem, y = Value, fill = Ecosystem)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.6, linewidth = 0.4, width = 0.6) +
+  geom_jitter(width = 0.12, size = 1.6, alpha = 0.8, shape = 21, colour = "black") +
+  facet_grid(Variable ~ Period, scales = "free_y", switch = "y") +
+  scale_fill_manual(values = eco_cols, guide = "none") +
+  scale_x_discrete(labels = eco_labels) +
+  labs(
+    x = NULL, y = NULL,
+    subtitle = paste0("Site means ", ref_start, "\u2013", ref_end,
+                      " (each point = one site)")
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid.minor   = element_blank(),
+    panel.border       = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+    strip.background   = element_rect(fill = "grey90", colour = "black"),
+    strip.text         = element_text(face = "bold"),
+    strip.placement    = "outside"
+  )
+
+p_gruppen
+
+save_figure("climate_tundra_boreal_boxplots_1991_2020",
+            function() print(p_gruppen), width = 8, height = 6)
+```

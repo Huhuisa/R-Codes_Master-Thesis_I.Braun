@@ -1,0 +1,309 @@
+---
+title: "Modelldiagnostik für H1, H2 und H3"
+date: today
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=2.5cm
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,breakanywhere}
+editor: visual
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+```{r}
+# =============================================================================
+# Modelldiagnostik für H1, H2 und H3
+# -----------------------------------------------------------------------------
+# Modelle (Namen aus den Skripten):
+#   H1: h1_model                 lmer(z ~ forest_type * month + (1 | site))
+#       -> wird NICHT gespeichert, daher hier aus h1_bootstrap_results neu
+#          gefittet (identisch zum H1-Skript, Abschnitt 3.2)
+#   H2: h2_meta_model            rma.mv(yi = z, V = vi,
+#                                       mods = ~ vegetation_zone * season,
+#                                       random = ~ 1 | site)
+#       -> gespeichert als H2_meta_regression_model.rds
+#   H3: h3_temperature_model     lmer(z ~ period * forest_type * month + (1 | site))
+#       h3_precipitation_model   (gleiche Formel, Niederschlag)
+#       -> gespeichert als H3_*_mixed_model.rds
+# Wichtig: H1, H2 und H3 muessen nach der Korrektur von EN23619 (Boreal)
+# neu gerechnet worden sein. Das Skript prueft das unten und bricht sonst ab.
+# =============================================================================
+
+library(dplyr)
+library(lme4)
+library(lmerTest)   # die gespeicherten H3-Modelle sind lmerTest-Objekte
+library(metafor)
+
+set.seed(123)
+
+# ---- Pfade -------------------------------------------------------------------
+h1_file   <- "D:/Thesis Results structured/statistische Verfahren/H1_results_for_H2.RData"
+h2_file   <- "D:/Thesis Results structured/Tabellen/H2_saisonaler_Niederschlag/H2_meta_regression_model.rds"
+h3_t_file <- "D:/Thesis Results structured/Tabellen/H3_temporal_climate_growth/H3_temperature_mixed_model.rds"
+h3_p_file <- "D:/Thesis Results structured/Tabellen/H3_temporal_climate_growth/H3_precipitation_mixed_model.rds"
+
+fig_dir   <- "D:/Thesis Results structured/Abbildungen"
+out_dir   <- "D:/Thesis Results structured/Tabellen/Modelldiagnostik"
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Findet eine Datei auch dann, wenn sie in einem anderen Unterordner liegt
+# (sucht rekursiv unter root_dir und nimmt die neueste Fundstelle)
+root_dir <- "D:/Thesis Results structured"
+locate <- function(path) {
+  if (file.exists(path)) return(path)
+  pattern <- paste0("^", gsub(".", "\\.", basename(path), fixed = TRUE), "$")
+  hits <- list.files(root_dir, pattern = pattern, recursive = TRUE,
+                     full.names = TRUE)
+  if (length(hits) == 0) {
+    stop("File not found: ", path, "\nAlso not found anywhere below ", root_dir,
+         ".\nPlease (re)render the script that creates it first.")
+  }
+  hits <- hits[order(file.mtime(hits), decreasing = TRUE)]
+  message("Using ", hits[1], "\n  (instead of ", path, ")")
+  hits[1]
+}
+
+h1_file   <- locate(h1_file)
+h2_file   <- locate(h2_file)
+h3_t_file <- locate(h3_t_file)
+h3_p_file <- locate(h3_p_file)
+
+# ---- Modelle laden bzw. neu fitten ------------------------------------------
+# H1: identische Aufbereitung wie im H1-Skript (h1_tmean -> h1_model_data)
+h1_env <- new.env()
+load(h1_file, envir = h1_env)
+h1_bootstrap_results <- get("h1_bootstrap_results", envir = h1_env)
+
+h1_model_data <- h1_bootstrap_results %>%
+  filter(variable == "tmean") %>%
+  transmute(
+    site        = factor(site),
+    forest_type = factor(forest_type),
+    month_num   = as.integer(as.character(month)),
+    r           = r
+  ) %>%
+  mutate(
+    month = factor(month_num, levels = 1:12, labels = month.name),
+    z     = atanh(r)
+  ) %>%
+  filter(!is.na(r), is.finite(z))
+
+# Summenkontraste wie im H1-Skript (aendern nur Typ-III-Tests, nicht die
+# Residuen)
+old_contrasts <- options(contrasts = c("contr.sum", "contr.poly"))
+h1_model <- lmer(
+  z ~ forest_type * month + (1 | site),
+  data = h1_model_data,
+  REML = TRUE
+)
+options(old_contrasts)
+
+h2_meta_model          <- readRDS(h2_file)
+h3_temperature_model   <- readRDS(h3_t_file)
+h3_precipitation_model <- readRDS(h3_p_file)
+
+# ---- Kontrolle: Klassifikation nach der Korrektur ---------------------------
+# Erwartet: EN23619 = Boreal; 8 boreale und 5 tundranahe Standorte.
+check_classification <- function(site, zone, label) {
+  tab <- unique(data.frame(site = as.character(site),
+                           zone = as.character(zone)))
+  n_boreal <- sum(tab$zone == "Boreal")
+  n_tundra <- sum(tab$zone == "Tundra")
+  en23619  <- tab$zone[tab$site == "EN23619"]
+  cat(sprintf("%-28s Boreal: %d  Tundra: %d  EN23619: %s\n",
+              label, n_boreal, n_tundra, paste(en23619, collapse = "/")))
+  if (!(n_boreal == 8 && n_tundra == 5 && identical(en23619, "Boreal"))) {
+    stop("Model '", label, "' does not use the corrected classification ",
+         "(expected 8 boreal / 5 tundra, EN23619 = Boreal). ",
+         "Please rerun the corresponding script first.")
+  }
+}
+
+cat("=== CHECK: SITE CLASSIFICATION ===\n")
+check_classification(h1_model_data$site, h1_model_data$forest_type, "H1 (temperature)")
+h2_frame <- h2_meta_model$data
+check_classification(h2_frame$site, h2_frame$vegetation_zone, "H2 (precipitation)")
+check_classification(h3_temperature_model@frame$site,
+                     h3_temperature_model@frame$forest_type, "H3 temperature")
+check_classification(h3_precipitation_model@frame$site,
+                     h3_precipitation_model@frame$forest_type, "H3 precipitation")
+
+# ---- 1) Varianzkomponenten, singulaere Fits, Konvergenz ----------------------
+lmer_summary <- function(m, label) {
+  vc  <- as.data.frame(VarCorr(m))
+  s_u <- vc$vcov[vc$grp == "site"]
+  s_e <- vc$vcov[vc$grp == "Residual"]
+  conv_msg <- m@optinfo$conv$lme4$messages
+  cat("\n----------", label, "----------\n")
+  print(VarCorr(m), comp = c("Variance", "Std.Dev."))
+  cat("Observations:", nobs(m), " Sites:", nlevels(m@frame$site), "\n")
+  cat("Singular fit:", lme4::isSingular(m), "\n")
+  cat("Convergence messages:",
+      if (is.null(conv_msg)) "none" else paste(conv_msg, collapse = " | "), "\n")
+  data.frame(
+    model             = label,
+    n_obs             = nobs(m),
+    n_sites           = nlevels(m@frame$site),
+    sigma2_site       = s_u,
+    sd_site           = sqrt(s_u),
+    sigma2_residual   = s_e,
+    sd_residual       = sqrt(s_e),
+    icc_site          = s_u / (s_u + s_e),
+    singular          = lme4::isSingular(m),
+    convergence_msg   = if (is.null(conv_msg)) "none" else paste(conv_msg, collapse = " | ")
+  )
+}
+
+cat("\n=== VARIANCE COMPONENTS (lmer) ===\n")
+variance_table <- bind_rows(
+  lmer_summary(h1_model,               "H1 temperature"),
+  lmer_summary(h3_temperature_model,   "H3 temperature"),
+  lmer_summary(h3_precipitation_model, "H3 precipitation")
+)
+
+# H2: rma.mv
+cat("\n---------- H2 precipitation (rma.mv) ----------\n")
+cat("sigma^2 (site):", signif(h2_meta_model$sigma2, 4),
+    " SD:", signif(sqrt(h2_meta_model$sigma2), 4),
+    " levels:", h2_meta_model$s.nlevels, "\n")
+cat("Residual heterogeneity: QE(df =", h2_meta_model$k - h2_meta_model$p, ") =",
+    round(h2_meta_model$QE, 3), ", p =", round(h2_meta_model$QEp, 4), "\n")
+
+h2_row <- data.frame(
+  model           = "H2 precipitation (rma.mv)",
+  n_obs           = h2_meta_model$k,
+  n_sites         = h2_meta_model$s.nlevels,
+  sigma2_site     = h2_meta_model$sigma2,
+  sd_site         = sqrt(h2_meta_model$sigma2),
+  sigma2_residual = NA_real_,   # bekannte Stichprobenvarianz vi, nicht geschaetzt
+  sd_residual     = NA_real_,
+  icc_site        = NA_real_,
+  singular        = h2_meta_model$sigma2 < 1e-8,
+  convergence_msg = "see profile likelihood below"
+)
+variance_table <- bind_rows(variance_table, h2_row)
+print(variance_table, digits = 3)
+
+# ---- 2) Profile-Likelihood fuer sigma^2 (H2): liegt die Schaetzung am Rand? --
+profile_ok <- tryCatch({
+  pdf(file.path(fig_dir, "Modelldiagnostik_H2_profile_sigma2.pdf"),
+      width = 6, height = 4)
+  profile(h2_meta_model, sigma2 = 1)
+  dev.off()
+  TRUE
+}, error = function(e) {
+  if (dev.cur() > 1) dev.off()
+  message("Profile likelihood not created: ", conditionMessage(e))
+  FALSE
+})
+
+# ---- 3) Residuen-Autokorrelation ueber die Monate ----------------------------
+# Lag-1-Autokorrelation der Residuen je Standort (bei H3 je Standort x Periode,
+# jeweils Reihe Oktober (Vorjahr)..September). Mit nur 12 Werten je Reihe ist die Schaetzung
+# unsicher und leicht negativ verzerrt; die Werte dienen als Anhaltspunkt.
+lag1_acf <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x) < 6) return(NA_real_)
+  acf(x, lag.max = 1, plot = FALSE)$acf[2]
+}
+
+acf_h1 <- {
+  d <- h1_model@frame
+  d$res <- resid(h1_model)
+  # growth-year order: Oct (previous year) ... Sep
+  d$month_num <- (as.integer(d$month) + 2) %% 12
+  d <- d[order(d$site, d$month_num), ]
+  sapply(split(d$res, d$site), lag1_acf)
+}
+
+acf_by_site_period <- function(m) {
+  d <- m@frame
+  d$res <- resid(m)
+  # growth-year order: Oct (previous year) ... Sep
+  d$month_num <- (as.integer(d$month) + 2) %% 12
+  d <- d[order(d$site, d$period, d$month_num), ]
+  sapply(split(d$res, list(d$site, d$period), drop = TRUE), lag1_acf)
+}
+acf_h3_t <- acf_by_site_period(h3_temperature_model)
+acf_h3_p <- acf_by_site_period(h3_precipitation_model)
+
+summ <- function(x, label) {
+  data.frame(model = label, n_series = sum(!is.na(x)),
+             mean_lag1 = mean(x, na.rm = TRUE),
+             median_lag1 = median(x, na.rm = TRUE),
+             min_lag1 = min(x, na.rm = TRUE),
+             max_lag1 = max(x, na.rm = TRUE))
+}
+acf_table <- bind_rows(
+  summ(acf_h1,   "H1 temperature (per site)"),
+  summ(acf_h3_t, "H3 temperature (per site x period)"),
+  summ(acf_h3_p, "H3 precipitation (per site x period)")
+)
+cat("\n=== LAG-1 AUTOCORRELATION OF RESIDUALS ACROSS MONTHS ===\n")
+print(acf_table, digits = 2)
+
+# ---- 4) Diagnoseplots ---------------------------------------------------------
+diag_lmer <- function(m, title) {
+  res <- resid(m)
+  fit <- fitted(m)
+  re  <- ranef(m)$site[, 1]
+  plot(fit, res, xlab = "Fitted values", ylab = "Residuals",
+       main = paste0(title, ": residuals vs fitted"), pch = 1)
+  abline(h = 0, lty = 2, col = "grey40")
+  lines(lowess(fit, res), col = "red")
+  qqnorm(res, main = paste0(title, ": QQ residuals"))
+  qqline(res)
+  qqnorm(re, main = paste0(title, ": QQ site intercepts"))
+  qqline(re)
+}
+
+diag_rma <- function(m, title) {
+  rs  <- rstandard(m)$z
+  fit <- as.numeric(fitted(m))
+  plot(fit, rs, xlab = "Fitted values (z)", ylab = "Standardised residuals",
+       main = paste0(title, ": residuals vs fitted"), pch = 1)
+  abline(h = 0, lty = 2, col = "grey40")
+  lines(lowess(fit, rs), col = "red")
+  qqnorm(rs, main = paste0(title, ": QQ standardised residuals"))
+  qqline(rs)
+  blup <- tryCatch(ranef(m)$site$intrcpt, error = function(e) NULL)
+  if (!is.null(blup)) {
+    qqnorm(blup, main = paste0(title, ": QQ site BLUPs"))
+    qqline(blup)
+  } else {
+    plot.new()
+  }
+}
+
+pdf_file <- file.path(fig_dir, "Modelldiagnostik_H1_H2_H3.pdf")
+pdf(pdf_file, width = 11, height = 4)
+par(mfrow = c(1, 3), mar = c(4.5, 4.5, 3, 1))
+diag_lmer(h1_model,               "H1 temperature")
+diag_rma(h2_meta_model,           "H2 precipitation")
+diag_lmer(h3_temperature_model,   "H3 temperature")
+diag_lmer(h3_precipitation_model, "H3 precipitation")
+dev.off()
+
+# ---- 5) Export -----------------------------------------------------------------
+readr::write_csv(variance_table, file.path(out_dir, "Modelldiagnostik_varianzkomponenten.csv"))
+readr::write_csv(acf_table,      file.path(out_dir, "Modelldiagnostik_residuen_autokorrelation.csv"))
+writeLines(capture.output(sessionInfo()), file.path(out_dir, "Modelldiagnostik_session_info.txt"))
+
+cat("\n=== DIAGNOSTICS FINISHED ===\n")
+cat("Figure:", pdf_file, "\n")
+cat("Tables:", out_dir, "\n")
+```

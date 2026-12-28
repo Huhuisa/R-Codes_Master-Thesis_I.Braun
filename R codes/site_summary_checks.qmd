@@ -1,0 +1,52 @@
+---
+title: "site summary checks"
+author: "Isabel Braun"
+format:
+  pdf:
+    toc: false
+    code-overflow: wrap
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+# Kennzahlen zur Belegung der Chronologien im fruehen Zeitfenster (1978-1999) je Standort
+library(dplyr)
+
+load("D:/Thesis Results structured/statistische Verfahren/h3_prerequisites.RData")
+# enthält master.list, wetter_liste, site_info
+
+early_years <- 1978:1999
+
+depth_all <- bind_rows(lapply(names(master.list), function(s) {
+  x <- master.list[[s]]
+  data.frame(site = s, year = as.integer(rownames(x)), n_trees = x$samp.depth)
+}))
+
+chron_start <- depth_all %>%
+  group_by(site) %>%
+  summarise(chronology_start = min(year), .groups = "drop")
+
+site_summary <- depth_all %>%
+  filter(year %in% early_years) %>%
+  group_by(site) %>%
+  summarise(
+    years_in_window = n(),                       # erwartet: 22
+    n_first_year    = n_trees[year == min(year)],
+    n_min           = min(n_trees),
+    n_median        = median(n_trees),
+    n_max           = max(n_trees),
+    years_below_5   = sum(n_trees < 5),
+    first_year_n5   = if (any(n_trees >= 5)) min(year[n_trees >= 5]) else NA_integer_,
+    .groups = "drop"
+  ) %>%
+  left_join(chron_start, by = "site") %>%
+  left_join(site_info[, c("location", "forest_type")],
+            by = c("site" = "location")) %>%
+  arrange(n_min)
+
+print(site_summary, n = 13)
+
+```
+
