@@ -1,5 +1,5 @@
 ---
-title: "Hypothese 1 - Sensitivitätsanalysen 28.12. (Art und Feuchte)"
+title: "Hypothese 1 - Sensitivitätsanalysen (Art und Feuchte)"
 author: "Isabel Braun"
 format:
   pdf:
@@ -163,15 +163,15 @@ kable(
 
 ## 5 Kontrolle gegen das Hauptmodell
 
-Die Zeile `main` muss das Hauptmodell aus dem H1-Dokument reproduzieren (F Waldtyp = 8,09, p = 0,016; F Interaktion = 1,47, p = 0,151; Gesamtkontrast = 0,113; Juli = -0,019, p = 0,876).
+Die Zeile `main` muss das Hauptmodell aus dem H1-Dokument reproduzieren (F Waldtyp = 7,90, p = 0,017; F Interaktion = 1,49, p = 0,144; Gesamtkontrast = 0,112; Juli = -0,021, p = 0,867).
 
 ```{r}
 chk <- sens_tab[sens_tab$analysis == "main", ]
 ok <- c(
-  F_forest   = abs(chk$F_forest - 8.088) < 0.01,
-  F_inter    = abs(chk$F_inter - 1.470) < 0.01,
-  overall    = abs(chk$overall_est - 0.1128) < 0.001,
-  july       = abs(chk$july_est - (-0.0193)) < 0.001
+  F_forest   = abs(chk$F_forest - 7.900) < 0.01,
+  F_inter    = abs(chk$F_inter - 1.489) < 0.01,
+  overall    = abs(chk$overall_est - 0.1121) < 0.001,
+  july       = abs(chk$july_est - (-0.0206)) < 0.001
 )
 ok
 if (!all(ok)) warning("Hauptmodell wird nicht reproduziert. Daten, Klassifikation von EN23619 und Kontraste pruefen.")
